@@ -650,6 +650,14 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                           </span>
                           <span className="text-stone-600" aria-hidden="true">·</span>
                           <span className="text-stone-400 truncate">{getTypeLabel(notif.type)}</span>
+                          {notif.metadata?.isWaitlistHighlight && (
+                            <>
+                              <span className="text-stone-600" aria-hidden="true">·</span>
+                              <span className="px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-300 border border-amber-400/35 font-extrabold text-[9px] uppercase tracking-wide shrink-0">
+                                Reserva Prioritária
+                              </span>
+                            </>
+                          )}
                           {!notif.read && (
                             <>
                               <span className="text-stone-600" aria-hidden="true">·</span>

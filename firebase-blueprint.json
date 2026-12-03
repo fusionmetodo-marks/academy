@@ -62,9 +62,34 @@
         "price": { "type": "number" },
         "imageUrl": { "type": "string" },
         "description": { "type": "string" },
-        "instructor": { "type": "string" }
+        "instructor": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "upcoming", "published"],
+          "description": "Publication lifecycle state: draft (hidden), upcoming (coming soon on showcase without purchase CTA), or published (live for purchase/enrollment)."
+        },
+        "isPublished": { "type": "boolean" },
+        "launchedAt": { "type": "string", "format": "date-time" },
+        "autoLaunchedFromUpcoming": { "type": "boolean" }
       },
       "required": ["title", "price"]
+    },
+    "CourseWaitlistEntry": {
+      "title": "CourseWaitlistEntry",
+      "description": "Stores a student's advance launch notification reservation for an upcoming course.",
+      "type": "object",
+      "properties": {
+        "courseId": { "type": "string", "maxLength": 128 },
+        "courseTitle": { "type": "string", "maxLength": 250 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 200 },
+        "userEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "notifiedAtMs": { "type": "number" },
+        "notifiedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["courseId", "userId", "createdAtMs"]
     },
     "Module": {
       "title": "Module",
@@ -389,6 +414,12 @@
         "$ref": "#/entities/Course"
       },
       "description": "Stores course metadata and public catalog items."
+    },
+    "/courses/{courseId}/waitlist/{userId}": {
+      "schema": {
+        "$ref": "#/entities/CourseWaitlistEntry"
+      },
+      "description": "Stores private student waitlist reservations for courses marked as upcoming."
     },
     "/modules/{moduleId}": {
       "schema": {

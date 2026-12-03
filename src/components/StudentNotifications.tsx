@@ -481,6 +481,14 @@ export default function StudentNotifications({
                       </span>
                       <span className="text-stone-600" aria-hidden="true">·</span>
                       <span className="text-stone-300 font-medium">{getTypeLabel(notif.type)}</span>
+                      {notif.metadata?.isWaitlistHighlight && (
+                        <>
+                          <span className="text-stone-600" aria-hidden="true">·</span>
+                          <span className="px-2 py-0.5 rounded bg-amber-400/20 text-amber-300 border border-amber-400/35 font-extrabold text-[10px] uppercase tracking-wider">
+                            Reserva Prioritária
+                          </span>
+                        </>
+                      )}
                       {courseName && (
                         <>
                           <span className="text-stone-600" aria-hidden="true">·</span>

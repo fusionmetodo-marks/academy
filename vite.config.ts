@@ -11,7 +11,10 @@ function firestoreReadGuardPlugin() {
     resolveId(source: string, importer?: string) {
       if (source !== 'firebase/firestore' || !importer) return null;
       const cleanImporter = importer.split('?')[0].replace(/\\/g, '/');
-      if (cleanImporter.endsWith('/src/services/guardedFirestore.ts')) {
+      if (
+        cleanImporter.endsWith('/src/firestore-bridge/raw.ts') ||
+        cleanImporter.endsWith('/src/services/guardedFirestore.ts')
+      ) {
         return null;
       }
       if (cleanImporter.includes('/src/')) {

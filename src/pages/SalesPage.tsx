@@ -34,10 +34,20 @@ import {
   GraduationCap,
   Clock,
   ArrowRightLeft,
-  RefreshCw
+  RefreshCw,
+  Bell,
+  BellRing
 } from 'lucide-react';
 import { subscribeUserEnrollments, addCourseToUser } from '../services/enrollmentService';
 import { slugify } from '../utils/slugify';
+import { CoursePublicationStatus } from '../types';
+import { isCourseUpcoming, isCourseVisibleInShowcase, resolveCourseStatus } from '../utils/courseStatus';
+import {
+  cancelCourseLaunchNotification,
+  reserveCourseLaunchNotification,
+  subscribeCourseWaitlistReservation,
+} from '../services/courseWaitlistService';
+import CourseWaitlistAuthModal from '../components/CourseWaitlistAuthModal';
 import { 
   subscribeUsdtExchangeConfig, 
   UsdtExchangeConfig, 
@@ -61,6 +71,7 @@ interface Course {
   price: number;
   coverImage: string;
   isPublished: boolean;
+  status?: CoursePublicationStatus;
   structureType?: 'modules' | 'single_lesson' | 'direct_link';
   authorId?: string;
   authorEmail?: string;
@@ -192,6 +203,10 @@ export default function SalesPage() {
   const [selectedCourseName, setSelectedCourseName] = useState('');
   const [selectedCourseForAuth, setSelectedCourseForAuth] = useState<Course | null>(null);
   const [enrolledCourseIds, setEnrolledCourseIds] = useState<string[]>([]);
+  const [waitlistStatusMap, setWaitlistStatusMap] = useState<Record<string, boolean>>({});
+  const [reservingCourseId, setReservingCourseId] = useState<string | null>(null);
+  const [waitlistModalCourse, setWaitlistModalCourse] = useState<Course | null>(null);
+  const [salesWaitlistToast, setSalesWaitlistToast] = useState<string | null>(null);
 
   // Track auth state and enrollments in real-time
   useEffect(() => {
@@ -282,8 +297,10 @@ export default function SalesPage() {
         }
 
         unsubscribeCourses = subscribeSharedCourses((allCourses) => {
-          const publishedCourses = allCourses.filter((c) => c.isPublished === true) as Course[];
-          setCourses(sortCoursesByLevel(publishedCourses));
+          const visibleCourses = allCourses
+            .filter((c) => isCourseVisibleInShowcase(c))
+            .map((c) => ({ ...c, status: resolveCourseStatus(c) })) as Course[];
+          setCourses(sortCoursesByLevel(visibleCourses));
           setIsLoadingCourses(false);
         }, (err) => {
           console.error("Erro ao carregar cursos na Landing Page:", err);
@@ -301,8 +318,76 @@ export default function SalesPage() {
     };
   }, []);
 
+  // Monitorar reservas ativas apenas dos cursos em "Próximo Lançamento" para o utilizador autenticado
+  useEffect(() => {
+    if (!currentUser?.uid) {
+      setWaitlistStatusMap({});
+      return;
+    }
+
+    const upcomingCourses = courses.filter((c) => isCourseUpcoming(c));
+    if (upcomingCourses.length === 0) {
+      setWaitlistStatusMap({});
+      return;
+    }
+
+    const unsubs = upcomingCourses.map((c) =>
+      subscribeCourseWaitlistReservation(c.id, currentUser.uid, (reserved) => {
+        setWaitlistStatusMap((prev) => ({ ...prev, [c.id]: reserved }));
+      })
+    );
+
+    return () => {
+      unsubs.forEach((unsub) => unsub());
+    };
+  }, [courses, currentUser?.uid]);
+
+  const showWaitlistToast = (msg: string) => {
+    setSalesWaitlistToast(msg);
+    setTimeout(() => setSalesWaitlistToast(null), 4000);
+  };
+
+  const handleUpcomingWaitlistAction = async (course: Course) => {
+    if (!currentUser) {
+      setWaitlistModalCourse(course);
+      return;
+    }
+    if (reservingCourseId) return;
+
+    const alreadyReserved = Boolean(waitlistStatusMap[course.id]);
+    try {
+      setReservingCourseId(course.id);
+      if (alreadyReserved) {
+        await cancelCourseLaunchNotification(course.id, currentUser.uid);
+        showWaitlistToast(`Aviso de lançamento cancelado para "${course.title}".`);
+      } else {
+        await reserveCourseLaunchNotification({
+          courseId: course.id,
+          courseTitle: course.title,
+          user: currentUser,
+        });
+        showWaitlistToast(`Aviso ativado! Vamos notificar você quando "${course.title}" lançar.`);
+      }
+    } catch (err) {
+      console.error('Erro ao atualizar reserva de lançamento:', err);
+      showWaitlistToast('Não foi possível atualizar o aviso agora. Tente novamente.');
+    } finally {
+      setReservingCourseId(null);
+    }
+  };
+
   // Handler for course CTA button clicks
   const handleCourseAction = async (course: Course) => {
+    if (isCourseUpcoming(course)) {
+      const courseSlug = slugify(course.title);
+      if (!currentUser) {
+        setWaitlistModalCourse(course);
+        return;
+      }
+      navigate(`/library/${courseSlug}`);
+      return;
+    }
+
     const isFree = !course.price || course.price === 0;
     const isAlreadyEnrolled = enrolledCourseIds.includes(course.id);
     const courseSlug = slugify(course.title);
@@ -475,14 +560,23 @@ export default function SalesPage() {
               {courses.map((course) => {
                 const isFree = !course.price || course.price === 0;
                 const isAlreadyEnrolled = enrolledCourseIds.includes(course.id);
+                const isUpcoming = isCourseUpcoming(course);
+                const isReserved = Boolean(waitlistStatusMap[course.id]);
                 
                 return (
                   <div 
                     key={course.id} 
-                    className="bg-[#181818]/60 border border-white/5 rounded-2xl overflow-hidden hover:border-[#e9c349]/30 transition-all flex flex-col group hover:shadow-2xl hover:shadow-[#e9c349]/5"
+                    className={`bg-[#181818]/60 border rounded-2xl overflow-hidden transition-all flex flex-col group hover:shadow-2xl ${
+                      isUpcoming
+                        ? 'border-amber-400/25 hover:border-amber-400/50 hover:shadow-amber-500/5'
+                        : 'border-white/5 hover:border-[#e9c349]/30 hover:shadow-[#e9c349]/5'
+                    }`}
                   >
                     {/* Course Header/Cover */}
-                    <div className="h-48 overflow-hidden relative bg-stone-900">
+                    <div
+                      onClick={() => isUpcoming && currentUser && navigate(`/library/${slugify(course.title)}`)}
+                      className={`h-48 overflow-hidden relative bg-stone-900 ${isUpcoming && currentUser ? 'cursor-pointer' : ''}`}
+                    >
                       {course.coverImage ? (
                         <img 
                           src={course.coverImage} 
@@ -495,14 +589,25 @@ export default function SalesPage() {
                         </div>
                       )}
                       <div className="absolute top-4 left-4">
-                        <span className={`text-[10px] uppercase font-black px-2.5 py-1 rounded-lg border tracking-wider shadow-lg ${
+                        <span className={`text-[10px] uppercase font-black px-2.5 py-1 rounded-lg border tracking-wider shadow-lg inline-flex items-center gap-1 backdrop-blur-md ${
                           isAlreadyEnrolled
                             ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40'
+                            : isUpcoming
+                            ? 'bg-black/80 text-amber-300 border-amber-400/45'
                             : isFree 
                             ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30' 
                             : 'bg-[#e9c349]/15 text-[#e9c349] border-[#e9c349]/30'
                         }`}>
-                          {isAlreadyEnrolled ? '✓ Na sua conta' : isFree ? 'Conteúdo Grátis' : 'Inscrição Premium'}
+                          {isUpcoming && !isAlreadyEnrolled && <Clock className="w-3 h-3" />}
+                          <span>
+                            {isAlreadyEnrolled
+                              ? '✓ Na sua conta'
+                              : isUpcoming
+                              ? 'Brevemente · Próximo Lançamento'
+                              : isFree
+                              ? 'Conteúdo Grátis'
+                              : 'Inscrição Premium'}
+                          </span>
                         </span>
                       </div>
                     </div>
@@ -560,7 +665,9 @@ export default function SalesPage() {
                             </>
                           ) : (
                             <>
-                              <span className="text-[10px] text-stone-500 font-bold uppercase tracking-widest font-headline">Valor do Curso</span>
+                              <span className="text-[10px] text-stone-500 font-bold uppercase tracking-widest font-headline">
+                                {isUpcoming ? 'Valor Previsto' : 'Valor do Curso'}
+                              </span>
                               {(() => {
                                 const discountInfo = getCourseDiscountInfo(course);
                                 if (discountInfo.isFree) {
@@ -599,8 +706,6 @@ export default function SalesPage() {
 
                         {/* Direct Call to Action buttons */}
                         {(() => {
-                          const isAlreadyEnrolled = enrolledCourseIds.includes(course.id);
-
                           if (isAlreadyEnrolled) {
                             return (
                               <button
@@ -611,6 +716,52 @@ export default function SalesPage() {
                                 <Play className="w-4 h-4 fill-white" />
                                 <span>Assistir Curso (Acesso Liberado)</span>
                               </button>
+                            );
+                          }
+
+                          if (isUpcoming) {
+                            const isToggling = reservingCourseId === course.id;
+                            return (
+                              <div className="space-y-2">
+                                <button
+                                  type="button"
+                                  id={`btn-sales-waitlist-${course.id}`}
+                                  onClick={() => handleUpcomingWaitlistAction(course)}
+                                  disabled={isToggling}
+                                  className={`w-full py-3.5 rounded-xl font-bold text-xs md:text-sm transition-all flex items-center justify-center gap-2 cursor-pointer border shadow-lg group-hover:scale-[1.01] disabled:opacity-60 ${
+                                    isReserved
+                                      ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/40'
+                                      : 'bg-amber-400/15 hover:bg-amber-400/25 text-amber-300 border-amber-400/45'
+                                  }`}
+                                  title={
+                                    isReserved
+                                      ? 'Aviso ativado para este lançamento. Clique para cancelar.'
+                                      : 'Receber notificação assim que a primeira aula for publicada'
+                                  }
+                                >
+                                  {isReserved ? (
+                                    <BellRing className="w-4 h-4 text-emerald-400" />
+                                  ) : (
+                                    <Bell className="w-4 h-4 text-amber-300" />
+                                  )}
+                                  <span>
+                                    {isToggling
+                                      ? 'Salvando aviso...'
+                                      : isReserved
+                                      ? 'Notificação Ativa ✓'
+                                      : 'Avise-me quando lançar'}
+                                  </span>
+                                </button>
+                                {currentUser && (
+                                  <button
+                                    type="button"
+                                    onClick={() => navigate(`/library/${slugify(course.title)}`)}
+                                    className="w-full text-[11px] font-semibold text-stone-400 hover:text-[#e9c349] transition-colors cursor-pointer py-1"
+                                  >
+                                    Ver detalhes do pré-lançamento →
+                                  </button>
+                                )}
+                              </div>
                             );
                           }
 
@@ -1145,6 +1296,24 @@ export default function SalesPage() {
         onClose={() => setShowChristmasAuthModal(false)}
         title={christmasBonusConfig.title || 'Bônus de Natal'}
       />
+
+      {/* Modal de Identificação para Reserva de Lançamento */}
+      <CourseWaitlistAuthModal
+        isOpen={Boolean(waitlistModalCourse)}
+        onClose={() => setWaitlistModalCourse(null)}
+        courseId={waitlistModalCourse?.id || ''}
+        courseTitle={waitlistModalCourse?.title || ''}
+        coursePrice={waitlistModalCourse?.price}
+        category={waitlistModalCourse?.category}
+      />
+
+      {/* Toast discreto de confirmação da lista de reservas */}
+      {salesWaitlistToast && (
+        <div className="fixed bottom-6 right-6 z-[1000] bg-[#161a16] border border-emerald-500/40 text-emerald-300 px-4 py-3 rounded-xl shadow-2xl text-xs font-bold flex items-center gap-2 max-w-sm animate-in slide-in-from-bottom-4">
+          <BellRing className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>{salesWaitlistToast}</span>
+        </div>
+      )}
 
       {/* Modal de Instalação e Testes Android */}
       <AndroidInstallModal

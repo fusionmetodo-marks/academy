@@ -4,8 +4,10 @@ import { doc, getDoc, setDoc, updateDoc, collection, getDocs } from 'firebase/fi
 import { getAuth, onAuthStateChanged, User } from 'firebase/auth';
 import { db } from '../firebase';
 import { sendSystemNotification } from '../services/notificationService';
-import { PlatformSettings, Transaction, Coupon } from '../types';
+import { PlatformSettings, Transaction, Coupon, CoursePublicationStatus } from '../types';
 import { DEFAULT_CFA_LOGO, getValidLogoUrl, DEFAULT_SUPPORT_WHATSAPP } from '../utils/constants';
+import { resolveCourseStatus, isCourseUpcoming } from '../utils/courseStatus';
+import { slugify } from '../utils/slugify';
 
 export default function Checkout() {
   const navigate = useNavigate();
@@ -13,7 +15,16 @@ export default function Checkout() {
   const courseIdParam = searchParams.get('courseId') || '';
 
   const [currentUser, setCurrentUser] = useState<User | null>(null);
-  const [selectedCourse, setSelectedCourse] = useState<{ id: string; title: string; price: number; coverImage?: string; authorId?: string } | null>(null);
+  const [selectedCourse, setSelectedCourse] = useState<{
+    id: string;
+    title: string;
+    price: number;
+    coverImage?: string;
+    image?: string;
+    category?: string;
+    authorId?: string;
+    status?: CoursePublicationStatus;
+  } | null>(null);
   const [selectedMethod, setSelectedMethod] = useState('kwik');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -90,7 +101,10 @@ export default function Checkout() {
               title: data.title || 'Formação CFA',
               price: Number(data.price) || 0,
               coverImage: data.coverImage || data.imageUrl || data.image || '',
-              authorId: data.authorId
+              image: data.image || '',
+              category: data.category || 'course',
+              authorId: data.authorId,
+              status: resolveCourseStatus(data),
             });
             return;
           }
@@ -105,13 +119,17 @@ export default function Checkout() {
             title: fData.title || 'Formação CFA',
             price: Number(fData.price) || 0,
             coverImage: fData.coverImage || fData.imageUrl || fData.image || '',
-            authorId: fData.authorId
+            image: fData.image || '',
+            category: fData.category || 'course',
+            authorId: fData.authorId,
+            status: resolveCourseStatus(fData),
           });
         } else {
           setSelectedCourse({
             id: 'curso-cfa',
             title: 'Formação CFA',
-            price: 0
+            price: 0,
+            status: 'published',
           });
         }
       } catch (err) {
@@ -280,7 +298,7 @@ export default function Checkout() {
 
   const handleCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSubmitting) return;
+    if (isSubmitting || (selectedCourse && isCourseUpcoming(selectedCourse))) return;
     setIsSubmitting(true);
     
     const auth = getAuth();
@@ -386,6 +404,55 @@ export default function Checkout() {
       </nav>
 
       <main className="pt-28 pb-20 px-6 max-w-7xl mx-auto relative z-10">
+        {selectedCourse && isCourseUpcoming(selectedCourse) ? (
+          <div className="max-w-2xl mx-auto bg-[#141414]/95 border border-amber-400/35 rounded-3xl p-8 md:p-10 shadow-2xl text-center space-y-6">
+            <span className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-amber-400/15 text-amber-300 border border-amber-400/35 text-xs font-black uppercase tracking-widest font-mono">
+              <span className="material-symbols-outlined text-sm">hourglass_top</span>
+              Próximo Lançamento · Brevemente
+            </span>
+
+            {selectedCourse.coverImage && (
+              <div className="w-full max-w-sm mx-auto aspect-video rounded-2xl overflow-hidden border border-white/10 shadow-lg">
+                <img
+                  src={selectedCourse.coverImage}
+                  alt={courseTitle}
+                  className="w-full h-full object-cover"
+                  referrerPolicy="no-referrer"
+                />
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <h1 className="text-2xl md:text-3xl font-black font-headline text-white">
+                {courseTitle}
+              </h1>
+              <p className="text-sm font-bold text-[#e9c349] font-mono">
+                Valor Previsto: {coursePrice > 0 ? `Kz ${coursePrice.toLocaleString('pt-AO')}` : 'Gratuito'}
+              </p>
+            </div>
+
+            <p className="text-sm text-stone-300 leading-relaxed max-w-lg mx-auto">
+              Este treinamento está em pré-lançamento e ainda não abriu para pagamentos. Assim que a primeira aula visível for publicada, a inscrição será liberada automaticamente e você receberá uma notificação se estiver na lista de aviso.
+            </p>
+
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
+              <Link
+                to={`/library/${slugify(courseTitle) || courseId}`}
+                className="w-full sm:w-auto px-6 py-3.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-black font-extrabold text-sm inline-flex items-center justify-center gap-2 transition-all shadow-lg"
+              >
+                <span className="material-symbols-outlined text-lg">notifications_active</span>
+                <span>Ativar Aviso de Lançamento</span>
+              </Link>
+              <Link
+                to="/sales"
+                className="w-full sm:w-auto px-6 py-3.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-white font-bold text-sm inline-flex items-center justify-center gap-2 transition-all"
+              >
+                <span>Voltar à Vitrine</span>
+              </Link>
+            </div>
+          </div>
+        ) : (
+        <>
         {/* Header */}
         <div className="mb-12">
           <div className="flex items-center gap-2 text-secondary mb-2">
@@ -906,6 +973,8 @@ export default function Checkout() {
             </div>
           </div>
         </form>
+        </>
+        )}
       </main>
 
       {/* Footer */}

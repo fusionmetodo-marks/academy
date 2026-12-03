@@ -1,14 +1,16 @@
 import React, { useState, useEffect } from 'react';
-import { Plus, Edit, Trash2, MoreVertical, Copy, BookOpen, Layers, X, Check, Globe, Lock, AlertTriangle, ExternalLink, Image as ImageIcon, DollarSign, ClipboardPaste, Tag, Briefcase, TrendingUp, GraduationCap, ShieldCheck, FileText, ArrowRight, CreditCard, Gift, TreePine, Eye, EyeOff, Link2, Calendar, Clock } from 'lucide-react';
+import { Plus, Edit, Trash2, MoreVertical, Copy, BookOpen, Layers, X, Check, Globe, Lock, AlertTriangle, ExternalLink, Image as ImageIcon, DollarSign, ClipboardPaste, Tag, Briefcase, TrendingUp, GraduationCap, ShieldCheck, FileText, ArrowRight, CreditCard, Gift, TreePine, Eye, EyeOff, Link2, Calendar, Clock, Bell, Users } from 'lucide-react';
 import { doc, deleteDoc, setDoc, updateDoc, getDoc, serverTimestamp } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { isMasterEmail } from '../utils/constants';
-import { notifyNewCourse } from '../services/notificationService';
-import { Coupon } from '../types';
+import { notifyCourseOfficialLaunch } from '../services/notificationService';
+import { Coupon, CoursePublicationStatus } from '../types';
 import { subscribeCoupons, getCourseDiscountInfo } from '../utils/discountUtils';
 import { getCourseLevelOrder, sortCoursesByLevel } from '../utils/courseSorting';
 import { getCachedUserProfile, subscribeSharedCourses } from '../services/sharedFirestoreStore';
 import { slugify } from '../utils/slugify';
+import { COURSE_STATUS_META, resolveCourseStatus } from '../utils/courseStatus';
+import { subscribeCourseWaitlistCount } from '../services/courseWaitlistService';
 import christmasBonusCoverImg from '../assets/images/christmas_bonus_cover_1794907721101.jpg';
 import {
   ChristmasBonusConfig,
@@ -24,7 +26,7 @@ interface CourseItem {
   id: string;
   title: string;
   price: number;
-  status: 'published' | 'draft';
+  status: CoursePublicationStatus;
   modulesCount: number;
   order?: number;
   description?: string;
@@ -66,7 +68,7 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
     price: 0,
     description: '',
     coverImage: '',
-    isPublished: false,
+    status: 'draft' as CoursePublicationStatus,
     producerName: '',
     category: 'course' as 'course' | 'service',
     serviceType: 'Alavancagem de Banca',
@@ -84,7 +86,7 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
     price: 50000,
     description: '',
     coverImage: '',
-    isPublished: false,
+    status: 'draft' as CoursePublicationStatus,
     producerName: '',
     category: 'course' as 'course' | 'service',
     serviceType: 'Alavancagem de Banca',
@@ -95,6 +97,7 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
     serviceWhatsApp: ''
   });
   const [isCreating, setIsCreating] = useState(false);
+  const [waitlistCounts, setWaitlistCounts] = useState<Record<string, number>>({});
 
   // Estado e Modal do Bônus de Natal
   const [christmasBonus, setChristmasBonus] = useState<ChristmasBonusConfig>(
@@ -256,14 +259,16 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
           id: data.id,
           title: data.title || 'Curso Sem Título',
           price: Number(data.price) || 0,
-          status: (data.isPublished ?? data.status === 'published') ? 'published' : 'draft',
+          status: resolveCourseStatus(data),
           modulesCount: Array.isArray(data.modules) ? data.modules.length : (data.modulesCount || 0),
           order: data.order ?? detectedOrder,
           description: data.description || '',
           coverImage: data.coverImage || data.imageUrl || data.image || '',
           producerName: data.producerName || data.instructor || '',
           instructor: data.instructor || data.producerName || '',
-          authorId: data.authorId || ''
+          authorId: data.authorId || '',
+          category: data.category || 'course',
+          serviceType: data.serviceType,
         });
       });
       setCourses(sortCoursesByLevel(list));
@@ -275,6 +280,25 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
 
     return () => unsubCourses();
   }, []);
+
+  // Monitorar contagem de reservas em cursos marcados como "Próximo Lançamento"
+  useEffect(() => {
+    const upcomingCourses = courses.filter((c) => c.status === 'upcoming');
+    if (upcomingCourses.length === 0) {
+      setWaitlistCounts({});
+      return;
+    }
+
+    const unsubs = upcomingCourses.map((c) =>
+      subscribeCourseWaitlistCount(c.id, (count) => {
+        setWaitlistCounts((prev) => ({ ...prev, [c.id]: count }));
+      })
+    );
+
+    return () => {
+      unsubs.forEach((unsub) => unsub());
+    };
+  }, [courses]);
 
   // Escutar cupons ativos em tempo real
   useEffect(() => {
@@ -364,6 +388,17 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
   
   const handleCopyCheckoutLink = (course: CourseItem, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (course.status === 'upcoming') {
+      const courseSlug = slugify(course.title) || course.id;
+      const prelaunchLink = `${window.location.origin}/library/${courseSlug}`;
+      navigator.clipboard.writeText(prelaunchLink);
+      showToast(
+        `"${course.title}" está em Brevemente — link de pré-lançamento copiado! O checkout abre automaticamente após a 1.ª aula.`,
+        'success'
+      );
+      setOpenMenuId(null);
+      return;
+    }
     const link = `${window.location.origin}/checkout?courseId=${course.id}`;
     navigator.clipboard.writeText(link);
     showToast(`Link do Checkout de "${course.title}" copiado!`, 'success');
@@ -375,9 +410,14 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
     const courseSlug = slugify(course.title) || course.id;
     const link = `${window.location.origin}/library/${courseSlug}`;
     navigator.clipboard.writeText(link);
-    if (course.status !== 'published') {
+    if (course.status === 'draft') {
       showToast(
-        `Link de Informações copiado! Publique "${course.title}" para acesso externo.`,
+        `Link de Informações copiado! Publique ou coloque "${course.title}" em Brevemente para acesso externo.`,
+        'success'
+      );
+    } else if (course.status === 'upcoming') {
+      showToast(
+        `Link de Pré-lançamento de "${course.title}" copiado! Alunos já podem reservar o aviso.`,
         'success'
       );
     } else {
@@ -394,8 +434,15 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
       price: course.price,
       description: course.description || '',
       coverImage: course.coverImage || '',
-      isPublished: course.status === 'published',
-      producerName: course.producerName || course.instructor || ''
+      status: course.status,
+      producerName: course.producerName || course.instructor || '',
+      category: course.category === 'service' ? 'service' : 'course',
+      serviceType: course.serviceType || 'Alavancagem de Banca',
+      serviceRules: course.serviceRules || '',
+      minBank: course.minBank || '$50 (ou 50.000 Kz)',
+      profitShare: course.profitShare || '50% Trader / 50% Cliente',
+      deliveryTime: course.deliveryTime || '7 a 15 dias úteis',
+      serviceWhatsApp: course.serviceWhatsApp || ''
     });
   };
 
@@ -408,30 +455,42 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
     try {
       const courseRef = doc(db, 'courses', editingCourse.id);
       const finalSignature = editForm.producerName.trim() || 'Marks o Monstro';
-      await updateDoc(courseRef, {
+      const nextStatus = editForm.status;
+      const nextIsPublished = nextStatus === 'published' || nextStatus === 'upcoming';
+      const transitionedToPublished = nextStatus === 'published' && editingCourse.status !== 'published';
+      const wasUpcoming = editingCourse.status === 'upcoming';
+
+      const updatePayload: Record<string, any> = {
         title: editForm.title.trim(),
         price: Number(editForm.price) || 0,
         description: editForm.description.trim(),
         coverImage: editForm.coverImage.trim(),
         image: editForm.coverImage.trim(),
         imageUrl: editForm.coverImage.trim(),
-        isPublished: editForm.isPublished,
-        status: editForm.isPublished ? 'published' : 'draft',
+        isPublished: nextIsPublished,
+        status: nextStatus,
         producerName: finalSignature,
         instructor: finalSignature,
         updatedAt: serverTimestamp()
-      });
+      };
+
+      if (transitionedToPublished && wasUpcoming) {
+        updatePayload.launchedAt = serverTimestamp();
+      }
+
+      await updateDoc(courseRef, updatePayload);
 
       showToast(`Curso "${editForm.title.trim()}" atualizado com sucesso!`, 'success');
       
-      // Se alterou para publicado, notifica todos os alunos
-      if (editForm.isPublished && editingCourse.status !== 'published') {
-        notifyNewCourse({
+      // Se alterou para publicado, notifica todos os utilizadores (com destaque para lista de reservas se veio de Brevemente)
+      if (transitionedToPublished) {
+        notifyCourseOfficialLaunch({
           id: editingCourse.id,
           title: editForm.title.trim(),
           instructor: finalSignature,
           price: Number(editForm.price) || 0,
-          category: editingCourse.category
+          category: editingCourse.category,
+          fromUpcomingLaunch: wasUpcoming
         }).catch(err => console.warn('Erro ao notificar novo curso publicado:', err));
       }
 
@@ -478,17 +537,19 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
     }
 
     const finalSignature = newCourseForm.producerName.trim() || producerName;
+    const selectedStatus = newCourseForm.status;
+    const isVisibleInCatalog = selectedStatus === 'published' || selectedStatus === 'upcoming';
 
     const newId = `c_${Date.now()}`;
-    const newCourseData = {
+    const newCourseData: Record<string, any> = {
       title: newCourseForm.title.trim(),
       description: newCourseForm.description.trim() || (creationType === 'service' ? 'Serviço profissional de negociação e gestão de capital.' : 'Descrição da formação e estrutura prática.'),
       price: Number(newCourseForm.price) || 0,
       coverImage: newCourseForm.coverImage.trim(),
       image: newCourseForm.coverImage.trim(),
       imageUrl: newCourseForm.coverImage.trim(),
-      isPublished: newCourseForm.isPublished,
-      status: newCourseForm.isPublished ? 'published' : 'draft',
+      isPublished: isVisibleInCatalog,
+      status: selectedStatus,
       category: creationType, // 'course' ou 'service'
       serviceType: newCourseForm.serviceType || 'Alavancagem de Banca',
       serviceRules: newCourseForm.serviceRules || '',
@@ -519,15 +580,21 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
 
     try {
       await setDoc(doc(db, 'courses', newId), newCourseData);
-      showToast(`${creationType === 'service' ? 'Novo Serviço' : 'Novo Curso'} "${newCourseForm.title.trim()}" criado com sucesso!`, 'success');
+      showToast(
+        selectedStatus === 'upcoming'
+          ? `${creationType === 'service' ? 'Novo Serviço' : 'Novo Curso'} "${newCourseForm.title.trim()}" publicado como Próximo Lançamento!`
+          : `${creationType === 'service' ? 'Novo Serviço' : 'Novo Curso'} "${newCourseForm.title.trim()}" criado com sucesso!`,
+        'success'
+      );
 
-      if (newCourseForm.isPublished) {
-        notifyNewCourse({
+      if (selectedStatus === 'published') {
+        notifyCourseOfficialLaunch({
           id: newId,
           title: newCourseForm.title.trim(),
           instructor: finalSignature,
           price: Number(newCourseForm.price) || 0,
-          category: creationType
+          category: creationType,
+          fromUpcomingLaunch: false
         }).catch(err => console.warn('Erro ao notificar lançamento:', err));
       }
 
@@ -537,7 +604,7 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
         price: 50000,
         description: '',
         coverImage: '',
-        isPublished: false,
+        status: 'draft',
         producerName: '',
         category: 'course',
         serviceType: 'Alavancagem de Banca',
@@ -896,12 +963,15 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
               <div>
                 <div className="flex justify-between items-start mb-4">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className={`text-[10px] font-bold px-2.5 py-1 rounded-md tracking-wider uppercase ${
+                    <span className={`text-[10px] font-bold px-2.5 py-1 rounded-md tracking-wider uppercase inline-flex items-center gap-1 ${
                       course.status === 'published' 
                         ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30' 
+                        : course.status === 'upcoming'
+                        ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
                         : 'bg-yellow-500/15 text-yellow-400 border border-yellow-500/30'
                     }`}>
-                      {course.status === 'published' ? 'PUBLICADO' : 'RASCUNHO'}
+                      {course.status === 'upcoming' && <Bell className="w-2.5 h-2.5" />}
+                      {course.status === 'published' ? 'PUBLICADO' : course.status === 'upcoming' ? 'BREVEMENTE' : 'RASCUNHO'}
                     </span>
                     <span className={`text-[10px] font-bold px-2.5 py-1 rounded-md tracking-wider uppercase ${
                       course.category === 'service'
@@ -1075,15 +1145,23 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
                 })()}
               </div>
               
-              <div className="flex justify-between items-center mt-6 pt-4 border-t border-gray-800/80 text-xs">
-                <span className="text-gray-400 font-mono flex items-center gap-1.5">
-                  <BookOpen className="w-3.5 h-3.5 text-gray-500" />
-                  {course.modulesCount} {course.modulesCount === 1 ? 'Módulo' : 'Módulos'}
-                </span>
+              <div className="flex justify-between items-center mt-6 pt-4 border-t border-gray-800/80 text-xs gap-2">
+                <div className="flex items-center gap-3 flex-wrap">
+                  <span className="text-gray-400 font-mono flex items-center gap-1.5">
+                    <BookOpen className="w-3.5 h-3.5 text-gray-500" />
+                    {course.modulesCount} {course.modulesCount === 1 ? 'Módulo' : 'Módulos'}
+                  </span>
+                  {course.status === 'upcoming' && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-300 font-bold text-[11px]">
+                      <Users className="w-3 h-3" />
+                      <span>{waitlistCounts[course.id] ?? 0} reservas</span>
+                    </span>
+                  )}
+                </div>
                 <button 
                   id={`btn-manage-lessons-${course.id}`}
                   onClick={() => onSelectCourse(course.id)}
-                  className="text-[#e9c349] font-bold hover:underline cursor-pointer flex items-center gap-1 text-xs"
+                  className="text-[#e9c349] font-bold hover:underline cursor-pointer flex items-center gap-1 text-xs shrink-0"
                 >
                   Gerenciar Aulas →
                 </button>
@@ -1290,25 +1368,51 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
                 />
               </div>
 
-              <div className="flex items-center justify-between p-3.5 bg-black/60 border border-gray-800 rounded-xl">
+              <div className="p-3.5 bg-black/60 border border-gray-800 rounded-xl space-y-2.5">
                 <div>
-                  <p className="text-sm font-bold text-white">Status de Publicação</p>
-                  <p className="text-xs text-gray-400">
-                    {editForm.isPublished ? 'Visível para os alunos na plataforma' : 'Oculto (Rascunho de criação)'}
+                  <p className="text-sm font-bold text-white">Estado na Plataforma</p>
+                  <p className="text-xs text-gray-400 mt-0.5">
+                    {COURSE_STATUS_META[editForm.status].description}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setEditForm({ ...editForm, isPublished: !editForm.isPublished })}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    editForm.isPublished 
-                      ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' 
-                      : 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30'
-                  }`}
-                >
-                  {editForm.isPublished ? <Globe className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
-                  {editForm.isPublished ? 'Publicado' : 'Rascunho'}
-                </button>
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditForm({ ...editForm, status: 'draft' })}
+                    className={`px-2.5 py-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer border ${
+                      editForm.status === 'draft'
+                        ? 'bg-yellow-500/20 text-yellow-300 border-yellow-500/50 shadow-sm'
+                        : 'bg-black/60 text-gray-400 border-gray-800 hover:border-gray-700 hover:text-white'
+                    }`}
+                  >
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                    <span>Rascunho</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditForm({ ...editForm, status: 'upcoming' })}
+                    className={`px-2.5 py-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer border ${
+                      editForm.status === 'upcoming'
+                        ? 'bg-amber-500/20 text-amber-300 border-amber-400/50 shadow-sm'
+                        : 'bg-black/60 text-gray-400 border-gray-800 hover:border-gray-700 hover:text-white'
+                    }`}
+                  >
+                    <Bell className="w-3.5 h-3.5 shrink-0" />
+                    <span>Brevemente</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditForm({ ...editForm, status: 'published' })}
+                    className={`px-2.5 py-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer border ${
+                      editForm.status === 'published'
+                        ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/50 shadow-sm'
+                        : 'bg-black/60 text-gray-400 border-gray-800 hover:border-gray-700 hover:text-white'
+                    }`}
+                  >
+                    <Globe className="w-3.5 h-3.5 shrink-0" />
+                    <span>Publicado</span>
+                  </button>
+                </div>
               </div>
 
               <div className="pt-4 flex flex-col sm:flex-row gap-2.5 justify-between items-center">
@@ -1658,25 +1762,54 @@ export default function CoursesList({ onSelectCourse }: CoursesListProps) {
                 />
               </div>
 
-              <div className="flex items-center justify-between p-3.5 bg-black/60 border border-gray-800 rounded-xl">
+              <div className="p-3.5 bg-black/60 border border-gray-800 rounded-xl space-y-2.5">
                 <div>
-                  <p className="text-sm font-bold text-white">Publicar Imediatamente?</p>
-                  <p className="text-xs text-gray-400">
-                    {newCourseForm.isPublished ? 'Sim, visível imediatamente no catálogo' : 'Não, salvar como rascunho'}
+                  <p className="text-sm font-bold text-white">Estado Inicial na Vitrine</p>
+                  <p className="text-xs text-gray-400 mt-0.5">
+                    {COURSE_STATUS_META[newCourseForm.status].description}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setNewCourseForm({ ...newCourseForm, isPublished: !newCourseForm.isPublished })}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    newCourseForm.isPublished 
-                      ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' 
-                      : 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/30'
-                  }`}
-                >
-                  {newCourseForm.isPublished ? <Globe className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
-                  {newCourseForm.isPublished ? 'Publicado' : 'Rascunho'}
-                </button>
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    id="btn-new-course-status-draft"
+                    onClick={() => setNewCourseForm({ ...newCourseForm, status: 'draft' })}
+                    className={`px-2.5 py-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer border ${
+                      newCourseForm.status === 'draft'
+                        ? 'bg-yellow-500/20 text-yellow-300 border-yellow-500/50 shadow-sm'
+                        : 'bg-black/60 text-gray-400 border-gray-800 hover:border-gray-700 hover:text-white'
+                    }`}
+                  >
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                    <span>Rascunho</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-new-course-status-upcoming"
+                    onClick={() => setNewCourseForm({ ...newCourseForm, status: 'upcoming' })}
+                    className={`px-2.5 py-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer border ${
+                      newCourseForm.status === 'upcoming'
+                        ? 'bg-amber-500/20 text-amber-300 border-amber-400/50 shadow-sm'
+                        : 'bg-black/60 text-gray-400 border-gray-800 hover:border-gray-700 hover:text-white'
+                    }`}
+                  >
+                    <Bell className="w-3.5 h-3.5 shrink-0" />
+                    <span>Brevemente</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-new-course-status-published"
+                    onClick={() => setNewCourseForm({ ...newCourseForm, status: 'published' })}
+                    className={`px-2.5 py-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer border ${
+                      newCourseForm.status === 'published'
+                        ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/50 shadow-sm'
+                        : 'bg-black/60 text-gray-400 border-gray-800 hover:border-gray-700 hover:text-white'
+                    }`}
+                  >
+                    <Globe className="w-3.5 h-3.5 shrink-0" />
+                    <span>Publicado</span>
+                  </button>
+                </div>
               </div>
 
               <div className="pt-4 flex justify-end gap-3">

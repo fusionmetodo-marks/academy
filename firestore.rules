@@ -71,9 +71,48 @@ service cloud.firestore {
     }
 
     // 2. Vitrine de Cursos: Público para leitura da vitrine; escrita restrita a Admin / Produtor proprietário.
+    function isValidWaitlistId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCourseWaitlistEntry(data, courseId, userId) {
+      return data.keys().hasAll(['courseId', 'userId', 'createdAtMs']) &&
+        data.keys().hasOnly(['courseId', 'courseTitle', 'userId', 'userName', 'userEmail', 'createdAtMs', 'createdAt', 'notifiedAt', 'notifiedAtMs']) &&
+        data.courseId is string && data.courseId == courseId && data.courseId.size() <= 128 &&
+        data.userId is string && data.userId == userId && data.userId.size() <= 128 &&
+        (!('courseTitle' in data) || data.courseTitle == null || (data.courseTitle is string && data.courseTitle.size() <= 250)) &&
+        (!('userName' in data) || data.userName == null || (data.userName is string && data.userName.size() <= 200)) &&
+        (!('userEmail' in data) || data.userEmail == null || (data.userEmail is string && data.userEmail.size() <= 200)) &&
+        data.createdAtMs is number && data.createdAtMs > 0 &&
+        (!('createdAt' in data) || data.createdAt == request.time) &&
+        (!('notifiedAt' in data) || data.notifiedAt == null || data.notifiedAt == request.time) &&
+        (!('notifiedAtMs' in data) || data.notifiedAtMs == null || (data.notifiedAtMs is number && data.notifiedAtMs >= 0));
+    }
+
     match /courses/{courseId} {
       allow read: if true;
       allow create, update, delete: if isAdmin();
+
+      // Lista de espera / reservas de aviso para cursos em "Próximo Lançamento"
+      match /waitlist/{userId} {
+        allow get: if isValidWaitlistId(courseId) && isValidWaitlistId(userId) && isSignedIn() && (request.auth.uid == userId || isAdmin());
+        allow list: if isValidWaitlistId(courseId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
+        allow create: if isValidWaitlistId(courseId) && isValidWaitlistId(userId) && isSignedIn() &&
+          request.auth.uid == userId &&
+          isValidCourseWaitlistEntry(request.resource.data, courseId, userId) &&
+          exists(/databases/$(database)/documents/courses/$(courseId));
+        allow update: if isValidWaitlistId(courseId) && isValidWaitlistId(userId) && isSignedIn() &&
+          isValidCourseWaitlistEntry(request.resource.data, courseId, userId) && (
+            isAdmin() || (
+              request.auth.uid == userId &&
+              request.resource.data.userId == resource.data.userId &&
+              request.resource.data.courseId == resource.data.courseId &&
+              request.resource.data.createdAtMs == resource.data.createdAtMs &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['courseTitle', 'userName', 'userEmail'])
+            )
+          );
+        allow delete: if isValidWaitlistId(courseId) && isValidWaitlistId(userId) && isSignedIn() && (request.auth.uid == userId || isAdmin());
+      }
     }
 
     // 3. Módulos e Aulas:

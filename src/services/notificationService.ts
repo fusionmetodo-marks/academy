@@ -733,17 +733,30 @@ export const notifyNewCourse = async (course: {
   instructor?: string;
   price?: number;
   category?: string;
+  fromUpcomingLaunch?: boolean;
 }) => {
   const isMentorship =
     course.category === 'mentorship' ||
     course.category === 'service' ||
     String(course.title || '').toLowerCase().includes('mentoria');
 
+  const isFromLaunch = Boolean(course.fromUpcomingLaunch);
+
   return sendSystemNotification({
     type: 'new_course',
     scope: 'collective',
-    title: isMentorship ? '🎓 Nova Mentoria Disponível!' : '🎓 Novo Curso Disponível!',
-    message: isMentorship
+    title: isFromLaunch
+      ? isMentorship
+        ? '🚀 Mentoria Oficialmente Lançada!'
+        : '🚀 Curso Oficialmente Lançado!'
+      : isMentorship
+      ? '🎓 Nova Mentoria Disponível!'
+      : '🎓 Novo Curso Disponível!',
+    message: isFromLaunch
+      ? isMentorship
+        ? `A mentoria "${course.title}" acabou de lançar a primeira aula na Marks o Monstro - ACADEMY! Entre agora para prosseguir com o pagamento e garantir a sua vaga.`
+        : `O curso "${course.title}" acabou de lançar a primeira aula na Marks o Monstro - ACADEMY! Entre agora para prosseguir com o pagamento e adquirir o seu acesso.`
+      : isMentorship
       ? `A mentoria "${course.title}" foi publicada na Marks o Monstro - ACADEMY! Clique para ver os detalhes.`
       : `O curso "${course.title}" foi publicado na Marks o Monstro - ACADEMY! Clique para ver os detalhes e garantir a sua vaga.`,
     link: `/library/${slugify(course.title)}`,
@@ -754,10 +767,94 @@ export const notifyNewCourse = async (course: {
       courseTitle: course.title,
       category: course.category || 'course',
       isMentorship,
+      isOfficialLaunch: isFromLaunch,
       instructor: course.instructor || 'Marks o Monstro',
       price: course.price,
     },
   });
+};
+
+/**
+ * Executa o lançamento completo de um curso que estava em "Próximo Lançamento":
+ * 1) Notificação coletiva para todos os utilizadores com link para a página do curso;
+ * 2) Notificação individual prioritária com destaque para todos os utilizadores na lista de reservas.
+ */
+export const notifyCourseOfficialLaunch = async (course: {
+  id: string;
+  title: string;
+  instructor?: string;
+  price?: number;
+  category?: string;
+  fromUpcomingLaunch?: boolean;
+}): Promise<{ waitlistNotifiedCount: number }> => {
+  const isFromUpcoming = Boolean(course.fromUpcomingLaunch);
+  const courseLink = `/library/${slugify(course.title)}`;
+  const isMentorship =
+    course.category === 'mentorship' ||
+    course.category === 'service' ||
+    String(course.title || '').toLowerCase().includes('mentoria');
+
+  // 1. Anúncio coletivo para toda a plataforma
+  await notifyNewCourse({
+    ...course,
+    fromUpcomingLaunch: isFromUpcoming,
+  });
+
+  // 2. Destaque prioritário individual para quem clicou em "Avise-me"
+  try {
+    const { getCourseWaitlistEntries, markWaitlistEntriesNotified } = await import(
+      './courseWaitlistService'
+    );
+    const entries = await getCourseWaitlistEntries(course.id);
+    const pendingEntries = entries.filter((entry) => entry.userId && !entry.notifiedAtMs);
+
+    if (pendingEntries.length === 0) {
+      return { waitlistNotifiedCount: 0 };
+    }
+
+    const notifiedUserIds: string[] = [];
+    await Promise.allSettled(
+      pendingEntries.map(async (entry) => {
+        const firstName = String(entry.userName || '')
+          .trim()
+          .split(' ')[0];
+        const greeting = firstName ? `${firstName}, a` : 'A';
+        await sendSystemNotification({
+          type: 'new_course',
+          scope: 'individual',
+          title: `🔔 Reserva Lançada: ${course.title}`,
+          message: `${greeting} sua reserva para ${
+            isMentorship ? 'a mentoria' : 'o curso'
+          } "${course.title}" acabou de ficar disponível com a 1.ª aula publicada! Entre na plataforma para prosseguir com o pagamento e adquirir o acesso.`,
+          link: courseLink,
+          targetRole: 'student',
+          targetUserId: entry.userId,
+          targetEmail: entry.userEmail || undefined,
+          metadata: {
+            scope: 'individual',
+            isWaitlistHighlight: true,
+            isOfficialLaunch: true,
+            courseId: course.id,
+            courseTitle: course.title,
+            category: course.category || 'course',
+            price: course.price,
+            studentName: entry.userName || '',
+            studentEmail: entry.userEmail || '',
+          },
+        });
+        notifiedUserIds.push(entry.userId);
+      })
+    );
+
+    if (notifiedUserIds.length > 0) {
+      await markWaitlistEntriesNotified(course.id, notifiedUserIds);
+    }
+
+    return { waitlistNotifiedCount: notifiedUserIds.length };
+  } catch (err) {
+    console.warn('Erro ao notificar lista de reservas do lançamento:', err);
+    return { waitlistNotifiedCount: 0 };
+  }
 };
 
 /**

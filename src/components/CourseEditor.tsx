@@ -14,7 +14,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { 
-  notifyNewCourse, 
+  notifyCourseOfficialLaunch,
   notifyNewModule, 
   notifyNewLesson 
 } from '../services/notificationService';
@@ -38,12 +38,17 @@ import {
   ExternalLink,
   Copy,
   ClipboardPaste,
-  Tag
+  Tag,
+  Bell,
+  Users,
+  Rocket
 } from 'lucide-react';
 import LessonModal from './LessonModal';
 
-import { LessonLink, Coupon } from '../types';
+import { LessonLink, Coupon, CoursePublicationStatus } from '../types';
 import { subscribeCoupons, getCourseDiscountInfo } from '../utils/discountUtils';
+import { courseHasVisibleLesson, resolveCourseStatus } from '../utils/courseStatus';
+import { subscribeCourseWaitlistCount } from '../services/courseWaitlistService';
 
 interface Lesson {
   id: string;
@@ -80,7 +85,9 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
   const [coverImage, setCoverImage] = useState('');
   const [priceType, setPriceType] = useState<'free' | 'paid'>('paid');
   const [price, setPrice] = useState<number>(50000);
-  const [isPublished, setIsPublished] = useState(false);
+  const [publicationStatus, setPublicationStatus] = useState<CoursePublicationStatus>('draft');
+  const [waitlistCount, setWaitlistCount] = useState<number>(0);
+  const autoLaunchLockRef = React.useRef<boolean>(false);
   const [category, setCategory] = useState<'course' | 'mentorship' | 'service' | ''>('');
   const [modules, setModules] = useState<Module[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -131,7 +138,7 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
             const p = Number(data.price) || 0;
             setPrice(p);
             setPriceType(p === 0 ? 'free' : 'paid');
-            setIsPublished(data.isPublished ?? (data.status === 'published'));
+            setPublicationStatus(resolveCourseStatus(data));
             if (data.modules && Array.isArray(data.modules)) {
               setModules(data.modules);
             }
@@ -159,7 +166,7 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
             setDescription('');
             setCoverImage('');
             setPrice(0);
-            setIsPublished(false);
+            setPublicationStatus('draft');
             setModules([
               {
                 id: `m_${Date.now()}`,
@@ -195,6 +202,63 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
     return () => unsubCoupons();
   }, []);
 
+  // Monitorar total de reservas de lançamento quando o curso está em 'upcoming'
+  useEffect(() => {
+    if (!courseId || publicationStatus !== 'upcoming') {
+      setWaitlistCount(0);
+      return;
+    }
+    const unsub = subscribeCourseWaitlistCount(courseId, (count) => {
+      setWaitlistCount(count);
+    });
+    return () => unsub();
+  }, [courseId, publicationStatus]);
+
+  // Helper central de lançamento automático quando a 1.ª aula visível é publicada
+  const executeUpcomingAutoLaunch = async (updatedModules?: Module[]) => {
+    if (publicationStatus !== 'upcoming' || autoLaunchLockRef.current) return;
+    autoLaunchLockRef.current = true;
+
+    try {
+      setPublicationStatus('published');
+      setSaveStatus('Salvando...');
+
+      const courseRef = doc(db, 'courses', courseId);
+      const launchPayload: Record<string, any> = {
+        status: 'published',
+        isPublished: true,
+        launchedAt: serverTimestamp(),
+        autoLaunchedFromUpcoming: true,
+        updatedAt: serverTimestamp(),
+      };
+      if (updatedModules) {
+        launchPayload.modules = updatedModules;
+      }
+
+      await setDoc(courseRef, launchPayload, { merge: true });
+      setSaveStatus('Salvo');
+
+      const { waitlistNotifiedCount } = await notifyCourseOfficialLaunch({
+        id: courseId,
+        title: title || 'Curso Marks ACADEMY',
+        price: Number(price) || 0,
+        category: category || 'course',
+        fromUpcomingLaunch: true,
+      });
+
+      showEditorToast(
+        waitlistNotifiedCount > 0
+          ? `Primeira aula publicada! Curso lançado na vitrine e ${waitlistNotifiedCount} reserva(s) + todos os alunos notificados.`
+          : 'Primeira aula publicada! Curso lançado oficialmente e todos os utilizadores foram notificados.',
+        'success'
+      );
+    } catch (error) {
+      console.error('Erro no lançamento automático do curso:', error);
+      autoLaunchLockRef.current = false;
+      setSaveStatus('Erro');
+    }
+  };
+
   // 2. Sistema de Auto-Save Inteligente (Dispara quando você altera os campos)
   useEffect(() => {
     if (!title || isLoading) return;
@@ -202,17 +266,32 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
     setSaveStatus('Salvando...');
     const handler = setTimeout(async () => {
       try {
+        const shouldAutoLaunch =
+          publicationStatus === 'upcoming' &&
+          !autoLaunchLockRef.current &&
+          courseHasVisibleLesson({
+            structureType,
+            modules,
+            singleLessonVideoData,
+            directLinkUrl,
+          });
+
+        const nextStatus: CoursePublicationStatus = shouldAutoLaunch
+          ? 'published'
+          : publicationStatus;
+        const nextIsPublished = nextStatus === 'published' || nextStatus === 'upcoming';
+
         const courseRef = doc(db, 'courses', courseId);
-        await setDoc(courseRef, {
+        const savePayload: Record<string, any> = {
           title,
           description,
           coverImage,
           image: coverImage,
           imageUrl: coverImage,
           price: Number(price),
-          isPublished,
+          isPublished: nextIsPublished,
           category,
-          status: isPublished ? 'published' : 'draft',
+          status: nextStatus,
           modules,
           structureType,
           directLinkUrl,
@@ -222,7 +301,35 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
           singleLessonDescription,
           singleLessonLinks,
           updatedAt: serverTimestamp()
-        }, { merge: true });
+        };
+
+        if (shouldAutoLaunch) {
+          autoLaunchLockRef.current = true;
+          savePayload.launchedAt = serverTimestamp();
+          savePayload.autoLaunchedFromUpcoming = true;
+          setPublicationStatus('published');
+        }
+
+        await setDoc(courseRef, savePayload, { merge: true });
+
+        if (shouldAutoLaunch) {
+          notifyCourseOfficialLaunch({
+            id: courseId,
+            title: title || 'Curso Marks ACADEMY',
+            price: Number(price) || 0,
+            category: category || 'course',
+            fromUpcomingLaunch: true,
+          })
+            .then(({ waitlistNotifiedCount }) => {
+              showEditorToast(
+                waitlistNotifiedCount > 0
+                  ? `Primeira aula publicada! Curso lançado na vitrine e ${waitlistNotifiedCount} reserva(s) + todos os alunos notificados.`
+                  : 'Primeira aula publicada! Curso lançado oficialmente e todos os utilizadores foram notificados.',
+                'success'
+              );
+            })
+            .catch((err) => console.warn('Falha ao notificar lançamento automático:', err));
+        }
 
         // Sincronizar também no documento global de settings caso exista
         try {
@@ -250,37 +357,62 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
 
     return () => clearTimeout(handler);
   }, [
-    title, description, coverImage, price, isPublished, modules, 
+    title, description, coverImage, price, publicationStatus, category, modules, 
     structureType, directLinkUrl, singleLessonVideoSource, 
     singleLessonVideoData, singleLessonMaterials, singleLessonDescription, singleLessonLinks,
     courseId, isLoading
   ]);
 
-  // 3. Alternar Publicação (Publicado / Rascunho)
-  const togglePublish = async () => {
-    const newStatus = !isPublished;
-    setIsPublished(newStatus);
+  // 3. Alterar Estado de Publicação (Rascunho / Próximo Lançamento / Publicado)
+  const handleChangePublicationStatus = async (nextStatus: CoursePublicationStatus) => {
+    if (nextStatus === publicationStatus) return;
+    const prevStatus = publicationStatus;
+    const nextIsPublished = nextStatus === 'published' || nextStatus === 'upcoming';
+    const transitionedToPublished = nextStatus === 'published' && prevStatus !== 'published';
+    const wasUpcoming = prevStatus === 'upcoming';
+
+    setPublicationStatus(nextStatus);
     setSaveStatus('Salvando...');
     try {
       const courseRef = doc(db, 'courses', courseId);
-      await setDoc(courseRef, { 
-        isPublished: newStatus,
-        status: newStatus ? 'published' : 'draft',
+      const payload: Record<string, any> = {
+        isPublished: nextIsPublished,
+        status: nextStatus,
         updatedAt: serverTimestamp()
-      }, { merge: true });
+      };
+      if (transitionedToPublished && wasUpcoming) {
+        payload.launchedAt = serverTimestamp();
+      }
+      await setDoc(courseRef, payload, { merge: true });
       setSaveStatus('Salvo');
 
-      // Se o curso acabou de ser publicado, notifica todos os alunos
-      if (newStatus) {
-        notifyNewCourse({
+      if (nextStatus === 'upcoming') {
+        autoLaunchLockRef.current = false;
+        showEditorToast(
+          'Curso definido como Próximo Lançamento! Visível na vitrine com botão "Avise-me" até a 1.ª aula sair.',
+          'info'
+        );
+      } else if (transitionedToPublished) {
+        notifyCourseOfficialLaunch({
           id: courseId,
           title: title || 'Curso Marks ACADEMY',
-          price: Number(price) || 0
-        }).catch(err => console.warn('Falha ao disparar notificação de curso:', err));
+          price: Number(price) || 0,
+          category: category || 'course',
+          fromUpcomingLaunch: wasUpcoming
+        })
+          .then(({ waitlistNotifiedCount }) => {
+            showEditorToast(
+              wasUpcoming && waitlistNotifiedCount > 0
+                ? `Curso lançado oficialmente! ${waitlistNotifiedCount} reserva(s) + todos os utilizadores notificados.`
+                : 'Curso publicado e todos os utilizadores notificados!',
+              'success'
+            );
+          })
+          .catch(err => console.warn('Falha ao disparar notificação de curso:', err));
       }
     } catch (error) {
       console.error("Erro ao alterar publicação:", error);
-      setIsPublished(!newStatus); // Reverte se der erro
+      setPublicationStatus(prevStatus);
       setSaveStatus('Erro');
     }
   };
@@ -342,8 +474,8 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
       };
       setModules([...modules, newMod]);
 
-      // Dispara notificação de Novo Módulo
-      if (isPublished) {
+      // Dispara notificação de Novo Módulo apenas quando já está publicado (fora do pré-lançamento)
+      if (publicationStatus === 'published') {
         notifyNewModule({
           courseId,
           courseTitle: title || 'Curso Marks ACADEMY',
@@ -439,7 +571,10 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
   }) => {
     if (!selectedModuleId) return;
 
-    setModules(modules.map(mod => {
+    let addedLessonToPublishedModule = false;
+    let addedLessonInfo: { moduleId: string; moduleTitle: string; lessonId: string; lessonTitle: string } | null = null;
+
+    const nextModules = modules.map(mod => {
       if (mod.id === selectedModuleId) {
         if (editingLesson) {
           // Atualiza aula existente
@@ -480,16 +615,14 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
             links: lessonData.links || []
           };
 
-          // Dispara notificação de Nova Aula para alunos
-          if (isPublished) {
-            notifyNewLesson({
-              courseId,
-              courseTitle: title || 'Curso Marks ACADEMY',
+          if (mod.status !== 'draft') {
+            addedLessonToPublishedModule = true;
+            addedLessonInfo = {
               moduleId: selectedModuleId,
               moduleTitle: mod.title,
               lessonId: newLesson.id,
               lessonTitle: cleanLessonTitle
-            }).catch(err => console.warn('Erro ao disparar notificação de aula:', err));
+            };
           }
 
           return {
@@ -499,7 +632,36 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
         }
       }
       return mod;
-    }));
+    });
+
+    setModules(nextModules);
+
+    // Gatilho de lançamento automático: curso em "Próximo Lançamento" recebe a 1.ª aula visível
+    if (
+      publicationStatus === 'upcoming' &&
+      courseHasVisibleLesson({
+        structureType,
+        modules: nextModules,
+        singleLessonVideoData,
+        directLinkUrl
+      })
+    ) {
+      executeUpcomingAutoLaunch(nextModules);
+      return;
+    }
+
+    // Dispara notificação normal de Nova Aula quando o curso já estava publicado
+    if (publicationStatus === 'published' && addedLessonToPublishedModule && addedLessonInfo) {
+      const info = addedLessonInfo as { moduleId: string; moduleTitle: string; lessonId: string; lessonTitle: string };
+      notifyNewLesson({
+        courseId,
+        courseTitle: title || 'Curso Marks ACADEMY',
+        moduleId: info.moduleId,
+        moduleTitle: info.moduleTitle,
+        lessonId: info.lessonId,
+        lessonTitle: info.lessonTitle
+      }).catch(err => console.warn('Erro ao disparar notificação de aula:', err));
+    }
   };
 
 
@@ -687,8 +849,18 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
 
     showEditorToast(`Módulo "${newModule.title}" colado com sucesso com ${clonedLessons.length} aula(s)!`, 'success');
 
-    // Notificar se o curso estiver publicado
-    if (isPublished) {
+    // Dispara lançamento automático se o curso estava em Brevemente e o módulo colado trouxe aula visível
+    if (
+      publicationStatus === 'upcoming' &&
+      courseHasVisibleLesson({
+        structureType,
+        modules: finalModules,
+        singleLessonVideoData,
+        directLinkUrl
+      })
+    ) {
+      executeUpcomingAutoLaunch(finalModules);
+    } else if (publicationStatus === 'published') {
       notifyNewModule({
         courseId,
         courseTitle: title || 'Curso Marks ACADEMY',
@@ -718,7 +890,7 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
       }
       const copiedLesson = JSON.parse(copiedRaw) as Lesson;
       
-      setModules(modules.map(mod => {
+      const nextModules = modules.map(mod => {
         if (mod.id === moduleId) {
           const newLesson: Lesson = {
             ...copiedLesson,
@@ -734,8 +906,22 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
           };
         }
         return mod;
-      }));
-      showEditorToast(`Aula "${copiedLesson.title}" colada com sucesso neste módulo!`, 'success');
+      });
+      setModules(nextModules);
+
+      if (
+        publicationStatus === 'upcoming' &&
+        courseHasVisibleLesson({
+          structureType,
+          modules: nextModules,
+          singleLessonVideoData,
+          directLinkUrl
+        })
+      ) {
+        executeUpcomingAutoLaunch(nextModules);
+      } else {
+        showEditorToast(`Aula "${copiedLesson.title}" colada com sucesso neste módulo!`, 'success');
+      }
     } catch (e) {
       console.error(e);
       showEditorToast('Erro ao colar aula.', 'error');
@@ -1037,21 +1223,73 @@ export default function CourseEditor({ courseId, onBack }: CourseEditorProps) {
           </div>
         </div>
 
-        {/* Botão de Publicação e Status */}
-        <div className="flex items-center gap-3">
+        {/* Seletor de 3 Estados de Publicação */}
+        <div className="flex flex-wrap items-center gap-2 bg-[#131313] border border-gray-800 p-1.5 rounded-2xl shadow-lg">
           <button
-            onClick={togglePublish}
-            className={`px-5 py-2.5 rounded-xl font-bold text-sm flex items-center gap-2 transition-all cursor-pointer shadow-lg active:scale-95 ${
-              isPublished 
-                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 hover:bg-emerald-500/30' 
-                : 'bg-yellow-500/20 text-yellow-400 border border-yellow-500/40 hover:bg-yellow-500/30'
+            type="button"
+            id="btn-editor-status-draft"
+            onClick={() => handleChangePublicationStatus('draft')}
+            className={`px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer ${
+              publicationStatus === 'draft'
+                ? 'bg-yellow-500/20 text-yellow-300 border border-yellow-500/40 shadow'
+                : 'text-gray-400 hover:text-white border border-transparent'
             }`}
           >
-            {isPublished ? <Globe className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
-            {isPublished ? 'Curso Publicado' : 'Salvo como Rascunho (Publicar)'}
+            <Lock className="w-3.5 h-3.5" />
+            <span>Rascunho</span>
+          </button>
+
+          <button
+            type="button"
+            id="btn-editor-status-upcoming"
+            onClick={() => handleChangePublicationStatus('upcoming')}
+            className={`px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer ${
+              publicationStatus === 'upcoming'
+                ? 'bg-amber-500/25 text-amber-300 border border-amber-400/50 shadow'
+                : 'text-gray-400 hover:text-white border border-transparent'
+            }`}
+          >
+            <Bell className="w-3.5 h-3.5" />
+            <span>Brevemente</span>
+          </button>
+
+          <button
+            type="button"
+            id="btn-editor-status-published"
+            onClick={() => handleChangePublicationStatus('published')}
+            className={`px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer ${
+              publicationStatus === 'published'
+                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 shadow'
+                : 'text-gray-400 hover:text-white border border-transparent'
+            }`}
+          >
+            <Globe className="w-3.5 h-3.5" />
+            <span>Publicado</span>
           </button>
         </div>
       </div>
+
+      {publicationStatus === 'upcoming' && (
+        <div className="mb-8 rounded-2xl bg-gradient-to-r from-amber-500/15 via-[#181510] to-[#131313] border border-amber-400/40 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xl">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-400/20 text-amber-300 border border-amber-400/40 flex items-center justify-center shrink-0">
+              <Rocket className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-extrabold text-white font-headline flex items-center gap-2 flex-wrap">
+                <span>Modo Próximo Lançamento Ativo</span>
+                <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 border border-amber-400/35 inline-flex items-center gap-1">
+                  <Users className="w-3 h-3" />
+                  <span>{waitlistCount} reserva(s) na lista</span>
+                </span>
+              </h3>
+              <p className="text-xs text-stone-300 mt-1 leading-relaxed">
+                Este curso já aparece na vitrine pública com o valor previsto e o botão <strong className="text-amber-300">"Avise-me quando lançar"</strong> (sem botão de compra). Assim que publicar a <strong>1.ª aula visível</strong>, ele passa automaticamente para <strong>Publicado</strong> e todos os utilizadores serão notificados.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Grid de Configurações Principais */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-10">

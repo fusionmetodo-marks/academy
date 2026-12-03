@@ -5,12 +5,19 @@ import { onAuthStateChanged, User } from 'firebase/auth';
 import { auth, db } from '../firebase';
 import { subscribeUserEnrollments, addCourseToUser } from '../services/enrollmentService';
 import { getCachedDocument, subscribeSharedCourses } from '../services/sharedFirestoreStore';
-import { Play, SearchX, Plus, Check, BookmarkCheck, Sparkles, CheckCircle2, BookOpen, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Play, SearchX, Plus, Check, BookmarkCheck, Sparkles, CheckCircle2, BookOpen, ChevronLeft, ChevronRight, Bell, BellRing, Clock } from 'lucide-react';
 import ExpandableSearch from './ExpandableSearch';
-import { Coupon } from '../types';
+import { Coupon, CoursePublicationStatus } from '../types';
 import { EcosystemFooter } from './EcosystemFooter';
 import { isMasterEmail } from '../utils/constants';
 import { sortCoursesByLevel } from '../utils/courseSorting';
+import { isCourseUpcoming, isCourseVisibleInShowcase, resolveCourseStatus } from '../utils/courseStatus';
+import {
+  cancelCourseLaunchNotification,
+  reserveCourseLaunchNotification,
+  subscribeCourseWaitlistReservation,
+} from '../services/courseWaitlistService';
+import CourseWaitlistAuthModal from './CourseWaitlistAuthModal';
 import {
   subscribeChristmasBonusConfig,
   ChristmasBonusConfig,
@@ -27,6 +34,7 @@ export interface Course {
   price: number;
   coverImage: string;
   isPublished: boolean;
+  status?: CoursePublicationStatus;
   producerName?: string;
   instructor?: string;
   authorId?: string;
@@ -56,6 +64,9 @@ export default function StudentCatalog({ onSelectCourse }: StudentCatalogProps) 
     DEFAULT_CHRISTMAS_BONUS_CONFIG
   );
   const [showChristmasAuthModal, setShowChristmasAuthModal] = useState(false);
+  const [waitlistStatusMap, setWaitlistStatusMap] = useState<Record<string, boolean>>({});
+  const [reservingCourseId, setReservingCourseId] = useState<string | null>(null);
+  const [waitlistModalCourse, setWaitlistModalCourse] = useState<Course | null>(null);
 
   useEffect(() => {
     const unsub = subscribeChristmasBonusConfig((cfg) => {
@@ -209,7 +220,9 @@ export default function StudentCatalog({ onSelectCourse }: StudentCatalogProps) 
 
   useEffect(() => {
     const unsub = subscribeSharedCourses((allCourses) => {
-      const coursesList = allCourses.filter((c) => c.isPublished === true) as Course[];
+      const coursesList = allCourses
+        .filter((c) => isCourseVisibleInShowcase(c))
+        .map((c) => ({ ...c, status: resolveCourseStatus(c) })) as Course[];
       setCourses(sortCoursesByLevel(coursesList));
       setIsLoading(false);
     }, (error) => {
@@ -221,6 +234,24 @@ export default function StudentCatalog({ onSelectCourse }: StudentCatalogProps) 
   }, []);
 
   useEffect(() => {
+    if (!currentUser?.uid) {
+      setWaitlistStatusMap({});
+      return;
+    }
+    const upcoming = courses.filter((c) => isCourseUpcoming(c));
+    if (upcoming.length === 0) {
+      setWaitlistStatusMap({});
+      return;
+    }
+    const unsubs = upcoming.map((c) =>
+      subscribeCourseWaitlistReservation(c.id, currentUser.uid, (reserved) => {
+        setWaitlistStatusMap((prev) => ({ ...prev, [c.id]: reserved }));
+      })
+    );
+    return () => unsubs.forEach((u) => u());
+  }, [courses, currentUser?.uid]);
+
+  useEffect(() => {
     if (courses.length === 0) return;
     const timer = setInterval(() => {
       setCurrentIndex((prev) => (prev + 1) % courses.length);
@@ -228,8 +259,42 @@ export default function StudentCatalog({ onSelectCourse }: StudentCatalogProps) 
     return () => clearInterval(timer);
   }, [courses.length]);
 
+  const handleToggleWaitlist = async (e: React.MouseEvent, course: Course) => {
+    e.stopPropagation();
+    if (!currentUser) {
+      setWaitlistModalCourse(course);
+      return;
+    }
+    if (reservingCourseId) return;
+
+    const alreadyReserved = Boolean(waitlistStatusMap[course.id]);
+    try {
+      setReservingCourseId(course.id);
+      if (alreadyReserved) {
+        await cancelCourseLaunchNotification(course.id, currentUser.uid);
+        setToastMessage(`Aviso de lançamento cancelado para "${course.title}".`);
+      } else {
+        await reserveCourseLaunchNotification({
+          courseId: course.id,
+          courseTitle: course.title,
+          user: currentUser,
+        });
+        setToastMessage(`Notificação ativa! Avisaremos assim que "${course.title}" lançar.`);
+      }
+      setTimeout(() => setToastMessage(null), 4000);
+    } catch (err) {
+      console.error('Erro ao alternar reserva de lançamento:', err);
+    } finally {
+      setReservingCourseId(null);
+    }
+  };
+
   const handleQuickAddFreeCourse = async (e: React.MouseEvent, course: Course) => {
     e.stopPropagation();
+    if (isCourseUpcoming(course)) {
+      await handleToggleWaitlist(e, course);
+      return;
+    }
     if (enrollingCourseId) return;
     const currentUser = auth.currentUser;
     if (!currentUser) {
@@ -317,8 +382,12 @@ export default function StudentCatalog({ onSelectCourse }: StudentCatalogProps) 
 
         {/* Informações agrupadas no cantozinho inferior esquerdo de forma suave sem caixa ou borda */}
         <div className="absolute bottom-3 left-3 sm:bottom-6 sm:left-6 md:bottom-8 md:left-8 z-20 max-w-sm sm:max-w-md md:max-w-lg lg:max-w-xl pointer-events-auto">
-          <span className="bg-[#e9c349]/20 text-[#e9c349] text-[9px] sm:text-[10px] font-black px-2 py-0.5 rounded-full w-max mb-1.5 uppercase tracking-wider border border-[#e9c349]/30 inline-flex items-center gap-1 drop-shadow">
-            🌟 Em Destaque
+          <span className={`text-[9px] sm:text-[10px] font-black px-2 py-0.5 rounded-full w-max mb-1.5 uppercase tracking-wider border inline-flex items-center gap-1 drop-shadow ${
+            isCourseUpcoming(currentCourse)
+              ? 'bg-amber-500/20 text-amber-300 border-amber-400/40'
+              : 'bg-[#e9c349]/20 text-[#e9c349] border-[#e9c349]/30'
+          }`}>
+            {isCourseUpcoming(currentCourse) ? '⏳ Próximo Lançamento' : '🌟 Em Destaque'}
           </span>
           <h1 className="text-base sm:text-lg md:text-xl lg:text-2xl font-black text-white mb-1 drop-shadow-[0_2px_8px_rgba(0,0,0,0.9)] leading-tight line-clamp-2">
             {currentCourse.title}
@@ -340,6 +409,48 @@ export default function StudentCatalog({ onSelectCourse }: StudentCatalogProps) 
                 <span className="text-[11px] sm:text-xs font-bold px-3 py-2 bg-black/50 backdrop-blur-sm text-emerald-400 rounded-xl flex items-center gap-1.5 drop-shadow">
                   <Check className="w-3.5 h-3.5 stroke-[3]" /> Na sua conta
                 </span>
+              </>
+            ) : isCourseUpcoming(currentCourse) ? (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => handleToggleWaitlist(e, currentCourse)}
+                  disabled={reservingCourseId === currentCourse.id}
+                  className={`font-extrabold px-3.5 py-2 sm:px-4 sm:py-2.5 text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-lg active:scale-95 border ${
+                    waitlistStatusMap[currentCourse.id]
+                      ? 'bg-emerald-500/25 hover:bg-emerald-500/35 text-emerald-200 border-emerald-400/50'
+                      : 'bg-amber-400 hover:bg-amber-300 text-black border-amber-300'
+                  }`}
+                >
+                  {waitlistStatusMap[currentCourse.id] ? (
+                    <BellRing className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                  ) : (
+                    <Bell className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                  )}
+                  <span>
+                    {waitlistStatusMap[currentCourse.id] ? 'Notificação Ativa ✓' : 'Avise-me'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectCourse(currentCourse)}
+                  className="bg-black/65 hover:bg-black/80 text-white border border-white/20 font-bold px-3.5 py-2 sm:px-4 sm:py-2.5 text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all cursor-pointer backdrop-blur-sm"
+                >
+                  <BookOpen className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#e9c349]" />
+                  <span>Ver Detalhes</span>
+                </button>
+                {(() => {
+                  const discountInfo = getCourseDiscountInfo(currentCourse);
+                  return (
+                    <span className="text-xs sm:text-sm font-extrabold px-3 py-2 bg-black/50 backdrop-blur-sm rounded-xl text-[#e9c349] drop-shadow">
+                      {discountInfo.isFree
+                        ? 'GRÁTIS'
+                        : new Intl.NumberFormat('pt-AO', { style: 'currency', currency: 'AOA', maximumFractionDigits: 0, minimumFractionDigits: 0 }).format(
+                            discountInfo.hasDiscount ? discountInfo.discountedPrice : currentCourse.price
+                          )}
+                    </span>
+                  );
+                })()}
               </>
             ) : (
               <>
@@ -430,6 +541,8 @@ export default function StudentCatalog({ onSelectCourse }: StudentCatalogProps) 
             filteredCourses.map((course) => {
               const hasAccess = checkUserHasAccess(course);
               const isFree = !course.price || course.price === 0;
+              const isUpcoming = isCourseUpcoming(course);
+              const isReserved = Boolean(waitlistStatusMap[course.id]);
 
               return (
                 <div 
@@ -441,7 +554,11 @@ export default function StudentCatalog({ onSelectCourse }: StudentCatalogProps) 
                       onSelectCourse(course);
                     }
                   }} 
-                  className="bg-[#131313] border border-gray-800/80 rounded-xl sm:rounded-2xl overflow-hidden hover:border-[#e9c349]/50 transition-all cursor-pointer flex flex-col shadow-lg active:scale-[0.99] group"
+                  className={`bg-[#131313] border rounded-xl sm:rounded-2xl overflow-hidden transition-all cursor-pointer flex flex-col shadow-lg active:scale-[0.99] group ${
+                    isUpcoming
+                      ? 'border-amber-400/30 hover:border-amber-400/60'
+                      : 'border-gray-800/80 hover:border-[#e9c349]/50'
+                  }`}
                 >
                   <div className="h-36 sm:h-48 md:h-52 overflow-hidden relative">
                     {course.coverImage ? (
@@ -452,6 +569,10 @@ export default function StudentCatalog({ onSelectCourse }: StudentCatalogProps) 
                     {hasAccess ? (
                       <div className="absolute top-2.5 right-2.5 bg-emerald-500 text-black px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-full text-[10px] sm:text-xs font-black font-mono shadow-md flex items-center gap-1 backdrop-blur-md">
                         <Check className="w-3.5 h-3.5 stroke-[3]" /> Na sua conta
+                      </div>
+                    ) : isUpcoming ? (
+                      <div className="absolute top-2.5 right-2.5 bg-black/80 text-amber-300 border border-amber-400/45 px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-full text-[10px] sm:text-xs font-black font-mono shadow-md flex items-center gap-1 backdrop-blur-md">
+                        <Clock className="w-3 h-3" /> Brevemente
                       </div>
                     ) : isFree ? (
                       <div className="absolute top-2.5 right-2.5 bg-emerald-500/80 text-black px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-full text-[10px] sm:text-xs font-extrabold font-mono shadow-md backdrop-blur-md">
@@ -530,7 +651,26 @@ export default function StudentCatalog({ onSelectCourse }: StudentCatalogProps) 
                             );
                           })()}
 
-                          {isFree ? (
+                          {isUpcoming ? (
+                            <button
+                              type="button"
+                              id={`btn-catalog-waitlist-${course.id}`}
+                              onClick={(e) => handleToggleWaitlist(e, course)}
+                              disabled={reservingCourseId === course.id}
+                              className={`px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer border disabled:opacity-60 ${
+                                isReserved
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/25'
+                                  : 'bg-amber-400/15 text-amber-300 border-amber-400/45 hover:bg-amber-400/25'
+                              }`}
+                            >
+                              {isReserved ? (
+                                <BellRing className="w-3.5 h-3.5 text-emerald-400" />
+                              ) : (
+                                <Bell className="w-3.5 h-3.5 text-amber-300" />
+                              )}
+                              <span>{isReserved ? 'Notificação Ativa ✓' : 'Avise-me'}</span>
+                            </button>
+                          ) : isFree ? (
                             <span className="bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-bold hover:bg-emerald-500/20 transition-all flex items-center gap-1">
                               <BookOpen className="w-3.5 h-3.5" />
                               Matricular Grátis
@@ -564,6 +704,15 @@ export default function StudentCatalog({ onSelectCourse }: StudentCatalogProps) 
         isOpen={showChristmasAuthModal}
         onClose={() => setShowChristmasAuthModal(false)}
         title={christmasBonusConfig.title || 'Bônus de Natal'}
+      />
+
+      <CourseWaitlistAuthModal
+        isOpen={Boolean(waitlistModalCourse)}
+        onClose={() => setWaitlistModalCourse(null)}
+        courseId={waitlistModalCourse?.id || ''}
+        courseTitle={waitlistModalCourse?.title || ''}
+        coursePrice={waitlistModalCourse?.price}
+        category={waitlistModalCourse?.category}
       />
     </div>
   );

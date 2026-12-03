@@ -1,4 +1,4 @@
-import * as rawFirestore from 'firebase/firestore';
+import * as rawFirestore from '../firestore-bridge/raw';
 import {
   createSimulatedQuotaExceededError,
   isDailyReadAccessDisabledSync,
@@ -51,7 +51,7 @@ export {
   type Unsubscribe,
   type Firestore,
   type FirestoreError,
-} from 'firebase/firestore';
+} from '../firestore-bridge/raw';
 
 let globalSyncStarted = false;
 let initialSyncPromise: Promise<void> = Promise.resolve();

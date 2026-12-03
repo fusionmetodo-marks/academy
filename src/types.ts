@@ -73,12 +73,18 @@ export interface Module {
   lessons: Lesson[];
 }
 
+export type CoursePublicationStatus = 'draft' | 'upcoming' | 'published';
+
 export interface Course {
   id: string;
   title: string;
   instructor: string;
   coverImage?: string;
   description?: string;
+  status?: CoursePublicationStatus;
+  isPublished?: boolean;
+  launchedAt?: any;
+  autoLaunchedFromUpcoming?: boolean;
   structureType?: 'modules' | 'single_lesson' | 'direct_link';
   directLinkUrl?: string;
   singleLessonVideoSource?: 'youtube' | 'wistia';

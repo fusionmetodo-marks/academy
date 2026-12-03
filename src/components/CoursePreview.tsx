@@ -1,11 +1,19 @@
 import React, { useState, useEffect } from 'react';
-import { Lock, PlayCircle, ArrowLeft, CheckCircle2, Shield, Clock, Check, Unlock, ArrowRight, Sparkles, Tag, Laptop, RefreshCw, ShieldAlert, MessageCircle } from 'lucide-react';
-import { doc, getDoc, setDoc, collection, getDocs } from 'firebase/firestore';
+import { Lock, PlayCircle, ArrowLeft, CheckCircle2, Shield, Clock, Check, Unlock, ArrowRight, Sparkles, Laptop, RefreshCw, Bell, BellRing, Hourglass } from 'lucide-react';
+import { doc, getDoc, collection, getDocs } from 'firebase/firestore';
+import { onAuthStateChanged, User } from 'firebase/auth';
 import { db, auth } from '../firebase';
 import { subscribeUserEnrollments, addCourseToUser } from '../services/enrollmentService';
+import {
+  cancelCourseLaunchNotification,
+  reserveCourseLaunchNotification,
+  subscribeCourseWaitlistReservation,
+} from '../services/courseWaitlistService';
 import { LinkifiedText } from './LinkifiedText';
+import CourseWaitlistAuthModal from './CourseWaitlistAuthModal';
 import { useNavigate } from 'react-router-dom';
-import { Coupon } from '../types';
+import { Coupon, CoursePublicationStatus } from '../types';
+import { resolveCourseStatus } from '../utils/courseStatus';
 import { slugify } from '../utils/slugify';
 
 interface CoursePreviewProps {
@@ -34,11 +42,13 @@ interface CourseData {
   profitShare?: string;
   deliveryTime?: string;
   serviceWhatsApp?: string;
+  status?: CoursePublicationStatus;
   modules: CourseModule[];
 }
 
 export default function CoursePreview({ courseId, onBack, onOpenCheckout }: CoursePreviewProps) {
   const navigate = useNavigate();
+  const [currentUser, setCurrentUser] = useState<User | null>(() => auth.currentUser);
   const [course, setCourse] = useState<CourseData | null>(null);
   const [loading, setLoading] = useState(true);
   const [isEnrolling, setIsEnrolling] = useState(false);
@@ -47,6 +57,19 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
   const [detectedCoupon, setDetectedCoupon] = useState<Coupon | null>(null);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authModalType, setAuthModalType] = useState<'checkout' | 'enroll'>('checkout');
+  const [isWaitlistReserved, setIsWaitlistReserved] = useState(false);
+  const [isWaitlistLoading, setIsWaitlistLoading] = useState(false);
+  const [waitlistFeedback, setWaitlistFeedback] = useState<string | null>(null);
+  const [showWaitlistAuthModal, setShowWaitlistAuthModal] = useState(false);
+
+  const isUpcoming = course?.status === 'upcoming';
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setCurrentUser(u);
+    });
+    return () => unsub();
+  }, []);
 
   const handleAuthRedirect = (action: 'checkout' | 'enroll') => {
     sessionStorage.setItem('post_register_course_id', courseId);
@@ -101,19 +124,74 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
   }, [courseId]);
 
   useEffect(() => {
-    const user = auth.currentUser;
-    if (!user) return;
+    if (!currentUser) {
+      setIsAlreadyEnrolled(false);
+      return;
+    }
 
-    const unsub = subscribeUserEnrollments(user, (enrollData) => {
+    const unsub = subscribeUserEnrollments(currentUser, (enrollData) => {
       const isEnrolled = Array.isArray(enrollData.enrolledCourses) && enrollData.enrolledCourses.includes(courseId);
       setIsAlreadyEnrolled(isEnrolled);
     });
 
     return () => unsub();
-  }, [courseId]);
+  }, [courseId, currentUser?.uid]);
+
+  useEffect(() => {
+    if (!courseId || !isUpcoming || !currentUser?.uid) {
+      setIsWaitlistReserved(false);
+      return;
+    }
+
+    const unsub = subscribeCourseWaitlistReservation(courseId, currentUser.uid, (reserved) => {
+      setIsWaitlistReserved(reserved);
+    });
+
+    return () => unsub();
+  }, [courseId, isUpcoming, currentUser?.uid]);
+
+  const showTimedWaitlistFeedback = (msg: string) => {
+    setWaitlistFeedback(msg);
+    setTimeout(() => {
+      setWaitlistFeedback((prev) => (prev === msg ? null : prev));
+    }, 5000);
+  };
+
+  const handleToggleWaitlist = async () => {
+    if (!courseId || !course) return;
+    const activeUser = auth.currentUser || currentUser;
+    if (!activeUser) {
+      setShowWaitlistAuthModal(true);
+      return;
+    }
+    if (isWaitlistLoading) return;
+
+    try {
+      setIsWaitlistLoading(true);
+      if (isWaitlistReserved) {
+        await cancelCourseLaunchNotification(courseId, activeUser.uid);
+        setIsWaitlistReserved(false);
+        showTimedWaitlistFeedback('Aviso de lançamento removido.');
+      } else {
+        await reserveCourseLaunchNotification({
+          courseId,
+          courseTitle: course.title,
+          user: activeUser,
+        });
+        setIsWaitlistReserved(true);
+        showTimedWaitlistFeedback('Notificação ativa! Avisaremos assim que a 1.ª aula sair.');
+      }
+    } catch (err) {
+      console.error('Erro ao atualizar reserva de lançamento:', err);
+      showTimedWaitlistFeedback('Não foi possível atualizar a sua reserva. Tente novamente.');
+    } finally {
+      setIsWaitlistLoading(false);
+    }
+  };
 
   const handleFreeEnroll = async () => {
-    const user = auth.currentUser;
+    if (isUpcoming) return;
+    const user = auth.currentUser || currentUser;
     if (!user) {
       setAuthModalType('enroll');
       setShowAuthModal(true);
@@ -136,9 +214,10 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
 
   // Se o aluno acabou de se cadastrar ou entrar vindo da ação de matricular grátis, conclui a matrícula
   useEffect(() => {
+    if (isUpcoming) return;
     const postRegAction = sessionStorage.getItem('post_register_action');
     const postRegCourseId = sessionStorage.getItem('post_register_course_id');
-    const user = auth.currentUser;
+    const user = auth.currentUser || currentUser;
 
     if (user && postRegAction === 'enroll' && postRegCourseId === courseId && !isAlreadyEnrolled && !isEnrolling && !enrolledSuccess) {
       sessionStorage.removeItem('post_register_action');
@@ -146,7 +225,38 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
       sessionStorage.removeItem('post_register_slug');
       handleFreeEnroll();
     }
-  }, [courseId, isAlreadyEnrolled]);
+  }, [courseId, isAlreadyEnrolled, currentUser?.uid, isUpcoming]);
+
+  // Se o visitante acabou de entrar/cadastrar após clicar em "Avise-me", conclui a reserva automaticamente
+  useEffect(() => {
+    if (!isUpcoming || !course) return;
+    const postRegAction = sessionStorage.getItem('post_register_action');
+    const postRegCourseId = sessionStorage.getItem('post_register_course_id');
+    const user = auth.currentUser || currentUser;
+
+    if (user && postRegAction === 'waitlist' && postRegCourseId === courseId) {
+      sessionStorage.removeItem('post_register_action');
+      sessionStorage.removeItem('post_register_course_id');
+      sessionStorage.removeItem('post_register_slug');
+
+      setIsWaitlistLoading(true);
+      reserveCourseLaunchNotification({
+        courseId,
+        courseTitle: course.title,
+        user,
+      })
+        .then(() => {
+          setIsWaitlistReserved(true);
+          showTimedWaitlistFeedback('Notificação ativa! Avisaremos assim que a 1.ª aula sair.');
+        })
+        .catch((err) => {
+          console.error('Erro ao concluir reserva pós-autenticação:', err);
+        })
+        .finally(() => {
+          setIsWaitlistLoading(false);
+        });
+    }
+  }, [courseId, isUpcoming, course?.title, currentUser?.uid]);
 
   useEffect(() => {
     const fetchCourse = async () => {
@@ -158,11 +268,13 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
         if (snap.exists()) {
           const data = snap.data();
           const rawModules = Array.isArray(data.modules) ? data.modules : [];
-          const formattedModules: CourseModule[] = rawModules.map((m: any, idx: number) => ({
-            id: m.id || `module-${idx}`,
-            title: m.title || `Módulo ${idx + 1}`,
-            lessonCount: Array.isArray(m.lessons) ? m.lessons.length : (m.lessonCount || 0)
-          }));
+          const formattedModules: CourseModule[] = rawModules
+            .filter((m: any) => m && m.status !== 'draft')
+            .map((m: any, idx: number) => ({
+              id: m.id || `module-${idx}`,
+              title: m.title || `Módulo ${idx + 1}`,
+              lessonCount: Array.isArray(m.lessons) ? m.lessons.length : (m.lessonCount || 0)
+            }));
 
           setCourse({
             title: data.title || 'Curso Marks ACADEMY',
@@ -178,6 +290,7 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
             profitShare: data.profitShare || '',
             deliveryTime: data.deliveryTime || '',
             serviceWhatsApp: data.serviceWhatsApp || data.producerPhone || data.producerWhatsApp || '',
+            status: resolveCourseStatus(data),
             modules: formattedModules
           });
         } else {
@@ -246,15 +359,14 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
           {/* Coluna da Esquerda: Descrição e Módulos */}
           <div className="order-2 lg:order-1 lg:col-span-2 space-y-6 sm:space-y-10">
             <div className="bg-[#131313]/70 backdrop-blur-md p-4 sm:p-6 md:p-8 rounded-2xl sm:rounded-3xl border border-gray-800/80 shadow-xl">
-              <div className="flex items-center gap-2 mb-2 sm:mb-3">
-                <span className="px-2.5 py-0.5 sm:px-3.5 sm:py-1 bg-[#e9c349]/20 text-[#e9c349] border border-[#e9c349]/30 rounded-full text-[10px] sm:text-xs font-bold font-mono uppercase tracking-widest shadow-sm">
-                  {course.category === 'service'
-                    ? `🛠️ ${course.serviceType || 'Serviço Operacional'} · Marks o Monstro`
-                    : course.category === 'mentorship'
-                    ? '👥 Mentoria VIP · Marks o Monstro'
-                    : '🌟 Formação Oficial · Marks o Monstro'}
-                </span>
-              </div>
+              {isUpcoming && (
+                <div className="flex flex-wrap items-center gap-2 mb-2 sm:mb-3">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 sm:px-3.5 sm:py-1 bg-amber-500/15 text-amber-300 border border-amber-400/40 rounded-full text-[10px] sm:text-xs font-black font-mono uppercase tracking-widest shadow-sm">
+                    <Hourglass className="w-3 h-3" />
+                    Próximo Lançamento · Brevemente
+                  </span>
+                </div>
+              )}
               <h1 className="text-xl sm:text-3xl md:text-4xl font-extrabold text-white mb-2 sm:mb-4 font-headline leading-tight drop-shadow-md">
                 {course.title}
               </h1>
@@ -315,10 +427,24 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
                     {course.modules.reduce((acc, m) => acc + m.lessonCount, 0)} aulas no total
                   </span>
                 </div>
-                
+
+                {isUpcoming && course.modules.reduce((acc, m) => acc + m.lessonCount, 0) === 0 && (
+                  <div className="mb-4 p-4 sm:p-5 rounded-2xl bg-amber-500/10 border border-amber-400/30 flex items-start gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/30 text-amber-300 flex items-center justify-center shrink-0">
+                      <Hourglass className="w-4 h-4" />
+                    </div>
+                    <div className="text-xs sm:text-sm text-stone-200 leading-relaxed">
+                      <p className="font-bold text-amber-300 font-headline mb-0.5">Conteúdo em Preparação</p>
+                      <p className="text-stone-300">
+                        As aulas deste treinamento ainda estão a ser gravadas. Assim que a primeira aula visível for publicada, o curso entra em lançamento oficial e todos com aviso ativo recebem notificação prioritária para concluir a inscrição.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
                 <div className="space-y-3">
                   {course.modules.map((mod, idx) => {
-                    const isUnlocked = isAlreadyEnrolled;
+                    const isUnlocked = isAlreadyEnrolled && !isUpcoming;
                     return (
                       <div 
                         key={idx} 
@@ -358,8 +484,12 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
                             <ArrowRight className="w-3.5 h-3.5" />
                           </button>
                         ) : (
-                          <span className="text-xs text-gray-500 font-mono uppercase tracking-wider bg-gray-800/50 px-2.5 py-1 rounded-md border border-gray-700/50">
-                            Bloqueado
+                          <span className={`text-xs font-mono uppercase tracking-wider px-2.5 py-1 rounded-md border ${
+                            isUpcoming
+                              ? 'text-amber-300 bg-amber-500/10 border-amber-400/30'
+                              : 'text-gray-500 bg-gray-800/50 border-gray-700/50'
+                          }`}>
+                            {isUpcoming ? 'Em Breve' : 'Bloqueado'}
                           </span>
                         )}
                       </div>
@@ -451,8 +581,10 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
                 return (
                   <div className="mb-6">
                     <div className="flex items-center justify-between mb-1.5 flex-wrap gap-1">
-                      <span className="text-xs uppercase text-gray-400 font-bold tracking-wider font-headline">Investimento Total</span>
-                      {detectedCoupon && course.price > 0 && (
+                      <span className="text-xs uppercase text-gray-400 font-bold tracking-wider font-headline">
+                        {isUpcoming ? 'Valor Previsto no Lançamento' : 'Investimento Total'}
+                      </span>
+                      {detectedCoupon && course.price > 0 && !isUpcoming && (
                         <span className="bg-[#e9c349]/20 text-[#e9c349] border border-[#e9c349]/40 text-[10px] font-extrabold px-2.5 py-0.5 rounded-full uppercase tracking-wider flex items-center gap-1 font-mono shadow-sm">
                           <Sparkles className="w-3 h-3 text-[#e9c349]" />
                           Cupom {detectedCoupon.code}: -{detectedCoupon.type === 'percentage' ? `${detectedCoupon.discountValue}%` : new Intl.NumberFormat('pt-AO', { style: 'currency', currency: 'AOA', maximumFractionDigits: 0 }).format(Number(detectedCoupon.discountValue))}
@@ -460,7 +592,7 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
                       )}
                     </div>
 
-                    {detectedCoupon && course.price > 0 ? (
+                    {detectedCoupon && course.price > 0 && !isUpcoming ? (
                       <div className="flex items-baseline gap-2.5 mt-1">
                         <div className="text-3xl font-extrabold font-headline text-[#e9c349]">
                           {new Intl.NumberFormat('pt-AO', { style: 'currency', currency: 'AOA', maximumFractionDigits: 0, minimumFractionDigits: 0 }).format(discountedPrice)}
@@ -476,12 +608,23 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
                     )}
 
                     <p className="text-xs text-gray-400 mt-2 flex items-center gap-1.5 font-medium">
-                      <Clock className="w-3.5 h-3.5 text-[#e9c349]" /> {!course.price || course.price === 0 ? 'Acesso livre e imediato ao conteúdo' : 'Pagamento único via Multicaixa / Express / IBAN'}
+                      <Clock className="w-3.5 h-3.5 text-[#e9c349] shrink-0" />
+                      {isUpcoming
+                        ? 'Lançamento automático ao publicar a 1.ª aula · Reserva gratuita de aviso'
+                        : !course.price || course.price === 0
+                        ? 'Acesso livre e imediato ao conteúdo'
+                        : 'Pagamento único via Multicaixa / Express / IBAN'}
                     </p>
                   </div>
                 );
               })()}
-              
+
+              {waitlistFeedback && (
+                <div className="mb-4 p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-semibold text-center">
+                  {waitlistFeedback}
+                </div>
+              )}
+
               {isAlreadyEnrolled || enrolledSuccess ? (
                 <button 
                   id="btn-watch-course-preview"
@@ -490,6 +633,42 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
                 >
                   <PlayCircle className="w-5 h-5" /> Assistir Aulas Agora
                 </button>
+              ) : isUpcoming ? (
+                <div className="space-y-2.5">
+                  <button
+                    id="btn-waitlist-course-preview"
+                    type="button"
+                    onClick={handleToggleWaitlist}
+                    disabled={isWaitlistLoading}
+                    className={`w-full font-extrabold py-4 px-4 rounded-xl active:scale-95 transition-all transform cursor-pointer shadow-lg font-headline text-base flex items-center justify-center gap-2 disabled:opacity-60 ${
+                      isWaitlistReserved
+                        ? 'bg-emerald-500/15 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-400/50'
+                        : 'bg-amber-400 hover:bg-amber-300 text-black'
+                    }`}
+                  >
+                    {isWaitlistReserved ? (
+                      <>
+                        <BellRing className="w-5 h-5" />
+                        <span>{isWaitlistLoading ? 'A atualizar...' : 'Notificação Ativa ✓'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Bell className="w-5 h-5" />
+                        <span>{isWaitlistLoading ? 'A reservar...' : 'Avise-me quando lançar'}</span>
+                      </>
+                    )}
+                  </button>
+                  {isWaitlistReserved && (
+                    <button
+                      type="button"
+                      onClick={handleToggleWaitlist}
+                      disabled={isWaitlistLoading}
+                      className="w-full text-[11px] font-semibold text-stone-400 hover:text-rose-300 transition-colors cursor-pointer py-1"
+                    >
+                      Cancelar aviso de lançamento
+                    </button>
+                  )}
+                </div>
               ) : !course.price || course.price === 0 ? (
                 <button 
                   id="btn-free-enroll-preview"
@@ -504,7 +683,7 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
                 <button 
                   id="btn-buy-course-preview"
                   onClick={() => {
-                    const user = auth.currentUser;
+                    const user = auth.currentUser || currentUser;
                     if (!user) {
                       setAuthModalType('checkout');
                       setShowAuthModal(true);
@@ -526,6 +705,10 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
               <p className="text-xs text-center text-gray-400 mt-4 leading-relaxed">
                 {isAlreadyEnrolled || enrolledSuccess 
                   ? 'Acesso total e vitalício às aulas e aos materiais de apoio.' 
+                  : isUpcoming
+                  ? isWaitlistReserved
+                    ? 'Você receberá um alerta prioritário na plataforma assim que a 1.ª aula for publicada para prosseguir com o pagamento.'
+                    : 'Este treinamento está em pré-lançamento. Ative o aviso para ser notificado assim que a 1.ª aula for publicada.'
                   : (!course.price || course.price === 0 
                       ? 'Inscrição 100% gratuita. Matrícula instantânea e acesso imediato na sua conta.' 
                       : 'Acesso liberado imediatamente após validação do comprovativo pelo suporte.')}
@@ -604,6 +787,15 @@ export default function CoursePreview({ courseId, onBack, onOpenCheckout }: Cour
           </div>
         </div>
       )}
+
+      <CourseWaitlistAuthModal
+        isOpen={showWaitlistAuthModal}
+        onClose={() => setShowWaitlistAuthModal(false)}
+        courseId={courseId}
+        courseTitle={course.title}
+        coursePrice={course.price}
+        category={course.category}
+      />
     </div>
   );
 }

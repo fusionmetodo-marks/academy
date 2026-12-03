@@ -19,6 +19,7 @@ import { updateProfile } from 'firebase/auth';
 import { logout, auth, db } from '../firebase';
 import { useNavigate, useParams, useSearchParams, useLocation } from 'react-router-dom';
 import { DEFAULT_CFA_LOGO, getValidLogoUrl, isMasterEmail } from '../utils/constants';
+import { isCourseUpcoming, isCourseVisibleInShowcase } from '../utils/courseStatus';
 import { slugify } from '../utils/slugify';
 import { subscribeUserEnrollments } from '../services/enrollmentService';
 import {
@@ -368,25 +369,34 @@ export default function StudentPortal() {
           const q = query(collection(db, 'courses'), where('isPublished', '==', true));
           const snapshot = await getDocs(q);
           const courses = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as any));
-          const matchedCourse: any = courses.find((c: any) => slugify(c.title) === slug || c.id === slug);
+          const matchedCourse: any = courses.find(
+            (c: any) => isCourseVisibleInShowcase(c) && (slugify(c.title) === slug || c.id === slug)
+          );
           
           if (matchedCourse) {
             setSelectedCourse(matchedCourse);
+            const upcoming = isCourseUpcoming(matchedCourse);
             
             // Check post-registration actions
             const postRegAction = sessionStorage.getItem('post_register_action');
             const postRegId = sessionStorage.getItem('post_register_course_id');
             
             if (postRegId === matchedCourse.id) {
-              if (postRegAction === 'checkout') {
+              if (postRegAction === 'checkout' && !upcoming) {
                 setCurrentView('checkout');
+                sessionStorage.removeItem('post_register_action');
+                sessionStorage.removeItem('post_register_course_id');
+                sessionStorage.removeItem('post_register_slug');
               } else {
                 setCurrentView('preview');
+                if (postRegAction === 'checkout' && upcoming) {
+                  sessionStorage.removeItem('post_register_action');
+                  sessionStorage.removeItem('post_register_course_id');
+                  sessionStorage.removeItem('post_register_slug');
+                }
+                // Keep 'waitlist' and 'enroll' in sessionStorage for CoursePreview to consume once auth is ready
               }
-              sessionStorage.removeItem('post_register_action');
-              sessionStorage.removeItem('post_register_course_id');
-              sessionStorage.removeItem('post_register_slug');
-            } else if (currentView !== 'checkout') {
+            } else if (currentView !== 'checkout' || upcoming) {
               setCurrentView('preview');
             }
           } else {
@@ -519,6 +529,10 @@ export default function StudentPortal() {
   };
 
   const handleProceedToCheckout = (coupon?: any) => {
+    if (isCourseUpcoming(selectedCourse)) {
+      setCurrentView('preview');
+      return;
+    }
     setPreAppliedCoupon(coupon || null);
     setCurrentView('checkout');
     // Keeping same URL, just showing checkout component
