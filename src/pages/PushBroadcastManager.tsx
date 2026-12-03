@@ -50,6 +50,10 @@ import {
   requestPushPermission,
   playNotificationSound,
   generateDailyAdminSummaryNotification,
+  generateMonthlyAdminSummaryNotification,
+  generateAnnualAdminSummaryNotification,
+  getLocalDateKey,
+  BillingReportPeriod,
   SystemNotification
 } from '../services/notificationService';
 import { useSafeSubmitGuard } from '../utils/messageSendSafety';
@@ -123,7 +127,8 @@ export default function PushBroadcastManager() {
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [isSending, setIsSending] = useState(false);
   const broadcastGuard = useSafeSubmitGuard({ cooldownMs: 1200, duplicateWindowMs: 5000 });
-  const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
+  const [generatingPeriod, setGeneratingPeriod] = useState<BillingReportPeriod | null>(null);
+  const isGeneratingSummary = generatingPeriod !== null;
   const [pushStatus, setPushStatus] = useState<NotificationPermission | 'unsupported'>('default');
 
   // Toasts / Feedback
@@ -172,36 +177,56 @@ export default function PushBroadcastManager() {
     }
   };
 
-  // Disparo manual do relatório diário no horário configurado
-  const handleTriggerDailySummary = async () => {
-    setIsGeneratingSummary(true);
+  // Disparo manual com varredura real completa (Diário, Mensal ou Anual)
+  const handleTriggerSummaryReport = async (period: BillingReportPeriod = 'daily') => {
+    setGeneratingPeriod(period);
     try {
-      const res = await generateDailyAdminSummaryNotification(reportTime);
-      showToast(`📊 Relatório das ${reportTime} gerado! (${res.newStudents} alunos, ${res.enrollments} matrículas)`, 'success');
+      const res =
+        period === 'monthly'
+          ? await generateMonthlyAdminSummaryNotification({ force: true })
+          : period === 'annual'
+          ? await generateAnnualAdminSummaryNotification({ force: true })
+          : await generateDailyAdminSummaryNotification(reportTime, { force: true });
+
+      const revStr = `${Math.round(res.revenue || 0).toLocaleString('pt-AO')} Kz`;
+      const periodTitle = period === 'monthly' ? 'Mensal' : period === 'annual' ? 'Anual' : `Diário (${reportTime})`;
+      showToast(`📊 Relatório ${periodTitle}: ${revStr} | ${res.newStudents} registro(s) | ${res.enrollments} matrícula(s)!`, 'success');
       playNotificationSound();
-    } catch (err) {
-      console.error('Erro ao gerar relatório diário:', err);
-      showToast('Erro ao gerar relatório diário. Tente novamente.', 'error');
+    } catch (err: any) {
+      console.error(`Erro ao gerar relatório (${period}):`, err);
+      showToast(err?.message || 'Erro ao gerar relatório de faturamento. Tente novamente.', 'error');
     } finally {
-      setIsGeneratingSummary(false);
+      setGeneratingPeriod(null);
     }
   };
 
   // Verificação automática do horário agendado para admins logados
   useEffect(() => {
     const checkScheduledReport = async () => {
+      if (!auth.currentUser) return;
       const now = new Date();
       const [targetH, targetM] = reportTime.split(':').map(Number);
 
       if (now.getHours() === targetH && now.getMinutes() === targetM) {
         const lastRunKey = `lastDailyReportDate_${reportTime}`;
         const lastRun = localStorage.getItem(lastRunKey);
-        const todayStr = now.toISOString().split('T')[0];
+        const todayStr = getLocalDateKey(now);
 
         if (lastRun !== todayStr) {
-          localStorage.setItem(lastRunKey, todayStr);
-          await generateDailyAdminSummaryNotification(reportTime);
-          showToast(`📊 Relatório das ${reportTime} transmitido automaticamente!`, 'info');
+          try {
+            const res = await generateDailyAdminSummaryNotification(reportTime, {
+              force: false,
+              targetDate: now,
+            });
+            if (res?.success) {
+              localStorage.setItem(lastRunKey, todayStr);
+              if (!res.skipped) {
+                showToast(`📊 Relatório das ${reportTime} transmitido automaticamente!`, 'info');
+              }
+            }
+          } catch (err) {
+            console.warn('Falha na verificação agendada do relatório diário:', err);
+          }
         }
       }
     };
@@ -609,16 +634,16 @@ export default function PushBroadcastManager() {
           </button>
         </div>
 
-        {/* RELATÓRIO DIÁRIO AUTOMÁTICO (HORÁRIO CONFIGURÁVEL) */}
+        {/* RELATÓRIO DE FATURAMENTO & INSCRIÇÕES (DIÁRIO, MENSAL E ANUAL) */}
         {(activeTab === 'all' || activeTab === 'report') && (
           <div className="mb-8 bg-gradient-to-r from-[#1c1c1a] via-[#16171a] to-[#0f1015] border border-[#e9c349]/30 rounded-3xl p-6 shadow-xl relative overflow-hidden transition-all">
             <div className="flex items-center justify-between border-b border-[#353534]/40 pb-4 mb-4">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="p-2 bg-[#e9c349]/20 border border-[#e9c349]/40 rounded-xl text-[#e9c349]">
                   <Clock className="w-5 h-5" />
                 </span>
                 <h2 className="text-lg font-bold text-white font-headline">
-                  Relatório Diário de Faturamento & Inscrições
+                  Relatórios de Faturamento & Inscrições (Diário, Mensal e Anual)
                 </h2>
                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
@@ -640,7 +665,7 @@ export default function PushBroadcastManager() {
               <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6 relative z-10 pt-2">
                 <div className="space-y-3 max-w-2xl">
                   <p className="text-xs text-stone-300 leading-relaxed">
-                    Todos os dias no horário configurado (<strong>{reportTime}</strong>), os administradores recebem automaticamente uma notificação push com o resumo completo do <strong>Faturamento do Dia (Kz)</strong>, número de <strong>Novos Alunos Cadastrados</strong> e <strong>Matrículas Efetuadas</strong>.
+                    Antes de disparar cada notificação, o sistema executa a varredura real das contas cadastradas e das transações aprovadas para apurar os valores exatos de <strong>Faturamento (Kz)</strong>, <strong>Novos Registros</strong> e <strong>Matrículas Efetuadas</strong> no dia, mês e ano.
                   </p>
 
                   {/* SELETOR E ALTERAÇÃO DE HORÁRIO */}
@@ -675,14 +700,37 @@ export default function PushBroadcastManager() {
                   </div>
                 </div>
 
-                <button
-                  onClick={handleTriggerDailySummary}
-                  disabled={isGeneratingSummary}
-                  className="w-full lg:w-auto px-6 py-3.5 bg-[#e9c349] hover:bg-[#d4b03f] disabled:opacity-50 text-black font-extrabold text-xs rounded-xl shadow-[0_4px_20px_rgba(233,195,73,0.3)] transition-all flex items-center justify-center gap-2 shrink-0 cursor-pointer active:scale-95 font-headline"
-                >
-                  <Sparkles className="w-4 h-4" />
-                  <span>{isGeneratingSummary ? 'Gerando Relatório...' : `Gerar Relatório das ${reportTime} Agora`}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerSummaryReport('daily')}
+                    disabled={isGeneratingSummary}
+                    className="flex-1 lg:flex-initial px-5 py-3.5 bg-[#e9c349] hover:bg-[#d4b03f] disabled:opacity-50 text-black font-extrabold text-xs rounded-xl shadow-[0_4px_20px_rgba(233,195,73,0.3)] transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-95 font-headline"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>{generatingPeriod === 'daily' ? 'Varrendo Dia...' : 'Diário Agora'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerSummaryReport('monthly')}
+                    disabled={isGeneratingSummary}
+                    className="flex-1 lg:flex-initial px-4 py-3.5 bg-[#181818] hover:bg-[#232322] border border-[#e9c349]/40 disabled:opacity-50 text-[#e9c349] font-extrabold text-xs rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-95 font-headline"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>{generatingPeriod === 'monthly' ? 'Varrendo Mês...' : 'Mensal Agora'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleTriggerSummaryReport('annual')}
+                    disabled={isGeneratingSummary}
+                    className="flex-1 lg:flex-initial px-4 py-3.5 bg-[#181818] hover:bg-[#232322] border border-emerald-500/40 disabled:opacity-50 text-emerald-400 font-extrabold text-xs rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-95 font-headline"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>{generatingPeriod === 'annual' ? 'Varrendo Ano...' : 'Anual Agora'}</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>

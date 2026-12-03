@@ -31,10 +31,16 @@ import {
   showNativeNotification,
   playNotificationSound,
   generateDailyAdminSummaryNotification,
+  generateMonthlyAdminSummaryNotification,
+  generateAnnualAdminSummaryNotification,
+  getLocalDateKey,
+  getLocalMonthKey,
+  getLocalYearKey,
   triggerAutomaticStudentReminders,
   triggerAutomatedProducerBillingReminders,
   inferNotificationScope,
 } from '../services/notificationService';
+import { onAuthStateChanged } from 'firebase/auth';
 import { auth } from '../firebase';
 import { getCachedDocument } from '../services/sharedFirestoreStore';
 import {
@@ -97,8 +103,17 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   }, [userRole, resolvedUserId]);
 
   // Scheduler exclusivo para administradores (singleton global para evitar execução duplicada no header mobile + desktop)
+  const [authReadyUid, setAuthReadyUid] = useState<string | null>(auth.currentUser?.uid || null);
+
   useEffect(() => {
-    if (userRole !== 'admin') return;
+    const unsubAuth = onAuthStateChanged(auth, (u) => {
+      setAuthReadyUid(u?.uid || null);
+    });
+    return () => unsubAuth();
+  }, []);
+
+  useEffect(() => {
+    if (userRole !== 'admin' || !authReadyUid) return;
 
     const myToken = Symbol('adminScheduler');
     if (activeAdminSchedulerToken !== null) {
@@ -108,6 +123,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
     const checkScheduledTriggers = async () => {
       try {
+        if (!auth.currentUser) return;
+
         const qState = getQuotaState();
         if (
           qState.pauseBackgroundSchedulers ||
@@ -127,15 +144,82 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
         const currentH = now.getHours();
         const currentM = now.getMinutes();
         const [targetH, targetM] = reportTime.split(':').map(Number);
+        const reachedReportTime =
+          Number.isFinite(targetH) && Number.isFinite(targetM)
+            ? currentH > targetH || (currentH === targetH && currentM >= targetM)
+            : currentH >= 20;
 
-        if (currentH > targetH || (currentH === targetH && currentM >= targetM)) {
+        // 1. Relatório Diário (com varredura real antes de disparar)
+        if (reachedReportTime) {
           const lastRunKey = `lastDailyReportDate_${reportTime}`;
           const lastRun = localStorage.getItem(lastRunKey);
-          const todayStr = now.toISOString().split('T')[0];
+          const todayStr = getLocalDateKey(now);
 
           if (lastRun !== todayStr) {
-            localStorage.setItem(lastRunKey, todayStr);
-            await generateDailyAdminSummaryNotification(reportTime);
+            const dailyRes = await generateDailyAdminSummaryNotification(reportTime, {
+              force: false,
+              targetDate: now,
+            });
+            if (dailyRes?.success) {
+              localStorage.setItem(lastRunKey, todayStr);
+            }
+          }
+        }
+
+        // 2. Relatório Mensal (último dia do mês no horário configurado ou fechamento do mês anterior nos primeiros 5 dias)
+        const monthLastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+        if (now.getDate() === monthLastDay && reachedReportTime) {
+          const monthKey = getLocalMonthKey(now);
+          const monthStorageKey = `lastMonthlyReport_${monthKey}`;
+          if (localStorage.getItem(monthStorageKey) !== 'done') {
+            const monthlyRes = await generateMonthlyAdminSummaryNotification({
+              force: false,
+              targetDate: now,
+            });
+            if (monthlyRes?.success) {
+              localStorage.setItem(monthStorageKey, 'done');
+            }
+          }
+        } else if (now.getDate() <= 5) {
+          const prevMonthLastDay = new Date(now.getFullYear(), now.getMonth(), 0);
+          const prevMonthKey = getLocalMonthKey(prevMonthLastDay);
+          const prevMonthStorageKey = `lastMonthlyReport_${prevMonthKey}`;
+          if (localStorage.getItem(prevMonthStorageKey) !== 'done') {
+            const prevMonthlyRes = await generateMonthlyAdminSummaryNotification({
+              force: false,
+              targetDate: prevMonthLastDay,
+            });
+            if (prevMonthlyRes?.success) {
+              localStorage.setItem(prevMonthStorageKey, 'done');
+            }
+          }
+        }
+
+        // 3. Relatório Anual (31 de dezembro no horário configurado ou fechamento do ano anterior nos primeiros 7 dias)
+        if (now.getMonth() === 11 && now.getDate() === 31 && reachedReportTime) {
+          const yearKey = getLocalYearKey(now);
+          const yearStorageKey = `lastAnnualReport_${yearKey}`;
+          if (localStorage.getItem(yearStorageKey) !== 'done') {
+            const annualRes = await generateAnnualAdminSummaryNotification({
+              force: false,
+              targetDate: now,
+            });
+            if (annualRes?.success) {
+              localStorage.setItem(yearStorageKey, 'done');
+            }
+          }
+        } else if (now.getMonth() === 0 && now.getDate() <= 7) {
+          const prevYearLastDay = new Date(now.getFullYear() - 1, 11, 31);
+          const prevYearKey = getLocalYearKey(prevYearLastDay);
+          const prevYearStorageKey = `lastAnnualReport_${prevYearKey}`;
+          if (localStorage.getItem(prevYearStorageKey) !== 'done') {
+            const prevAnnualRes = await generateAnnualAdminSummaryNotification({
+              force: false,
+              targetDate: prevYearLastDay,
+            });
+            if (prevAnnualRes?.success) {
+              localStorage.setItem(prevYearStorageKey, 'done');
+            }
           }
         }
 
@@ -158,7 +242,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
         activeAdminSchedulerToken = null;
       }
     };
-  }, [userRole]);
+  }, [userRole, authReadyUid]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {

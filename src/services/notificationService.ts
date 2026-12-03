@@ -23,7 +23,9 @@ import {
   executeWithSafetyCompensation,
   fetchWithRateCompensation,
 } from '../utils/messageSendSafety';
+import { isMasterEmail } from '../utils/constants';
 import {
+  getQuotaState,
   isQuotaExhaustedError,
   markFirestoreQuotaExhausted,
   recordMeteredFirestoreReads,
@@ -2132,81 +2134,492 @@ export const sendProducerDoubtMessage = async (payload: {
   }
 };
 
-export const generateDailyAdminSummaryNotification = async (scheduledTime: string = '20:00') => {
+export type BillingReportPeriod = 'daily' | 'monthly' | 'annual';
+
+export interface PeriodBillingMetrics {
+  periodKey: string;
+  label: string;
+  revenue: number;
+  newStudents: number;
+  enrollments: number;
+}
+
+export interface AdminBillingScanResult {
+  scannedAt: string;
+  daily: PeriodBillingMetrics;
+  monthly: PeriodBillingMetrics;
+  annual: PeriodBillingMetrics;
+  totalStudents: number;
+  totalApprovedRevenueAllTime: number;
+}
+
+const MONTH_NAMES_PT = [
+  'Janeiro',
+  'Fevereiro',
+  'Março',
+  'Abril',
+  'Maio',
+  'Junho',
+  'Julho',
+  'Agosto',
+  'Setembro',
+  'Outubro',
+  'Novembro',
+  'Dezembro',
+];
+
+export const parseFirestoreDateSafe = (val: any): Date | null => {
+  if (!val) return null;
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? null : val;
+  }
+  if (typeof val?.toDate === 'function') {
+    try {
+      const d = val.toDate();
+      return d instanceof Date && !Number.isNaN(d.getTime()) ? d : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof val?.toMillis === 'function') {
+    try {
+      const ms = Number(val.toMillis());
+      if (!Number.isFinite(ms) || ms <= 0) return null;
+      const d = new Date(ms);
+      return Number.isNaN(d.getTime()) ? null : d;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof val === 'object') {
+    const secs =
+      typeof val.seconds === 'number'
+        ? val.seconds
+        : typeof val._seconds === 'number'
+        ? val._seconds
+        : null;
+    if (secs !== null && Number.isFinite(secs)) {
+      const nanos =
+        typeof val.nanoseconds === 'number'
+          ? val.nanoseconds
+          : typeof val._nanoseconds === 'number'
+          ? val._nanoseconds
+          : 0;
+      const d = new Date(secs * 1000 + Math.floor(nanos / 1e6));
+      return Number.isNaN(d.getTime()) ? null : d;
+    }
+  }
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    const d = new Date(val > 1e11 ? val : val * 1000);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      const d = new Date(num > 1e11 ? num : num * 1000);
+      return Number.isNaN(d.getTime()) ? null : d;
+    }
+    const d = new Date(trimmed);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  return null;
+};
+
+export const getLocalDateKey = (date: Date = new Date()): string => {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
+export const getLocalMonthKey = (date: Date = new Date()): string => {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+};
+
+export const getLocalYearKey = (date: Date = new Date()): string => {
+  return String(date.getFullYear());
+};
+
+const formatKzAmount = (amount: number): string => {
+  const safeVal = Number.isFinite(amount) ? Math.max(0, Math.round(amount)) : 0;
+  return `${safeVal.toLocaleString('pt-AO')} Kz`;
+};
+
+const extractStudentRegistrationDate = (u: any): Date | null => {
+  if (!u || typeof u !== 'object') return null;
+  for (const field of ['createdAt', 'createdAtMs', 'registeredAt', 'joinedAt', 'timestamp']) {
+    const parsed = parseFirestoreDateSafe(u[field]);
+    if (parsed) return parsed;
+  }
+  // Fallback apenas caso o documento antigo não possua nenhum campo de cadastro inicial
+  return parseFirestoreDateSafe(u.approvedAt);
+};
+
+const extractTransactionEffectiveDate = (tx: any): Date | null => {
+  if (!tx || typeof tx !== 'object') return null;
+  return (
+    parseFirestoreDateSafe(tx.approvedAt) ||
+    parseFirestoreDateSafe(tx.createdAt) ||
+    parseFirestoreDateSafe(tx.timestamp) ||
+    parseFirestoreDateSafe(tx.updatedAt)
+  );
+};
+
+const isStudentAccountRecord = (u: any): boolean => {
+  if (!u || typeof u !== 'object') return false;
+  const cleanEmail = String(u.email || '').trim().toLowerCase();
+  if (isMasterEmail(cleanEmail)) return false;
+  const role = String(u.role || '').trim().toLowerCase();
+  const roleType = String(u.roleType || '').trim().toLowerCase();
+  if (
+    role === 'admin' ||
+    role === 'master_admin' ||
+    role === 'producer' ||
+    roleType === 'admin' ||
+    roleType === 'master_admin' ||
+    roleType === 'producer' ||
+    u.isMaster === true
+  ) {
+    return false;
+  }
+  return true;
+};
+
+const verifyActiveAdminCaller = async (): Promise<boolean> => {
+  const currentUser = auth.currentUser;
+  if (!currentUser) return false;
+  if (isMasterEmail(currentUser.email)) return true;
+
   try {
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-
-    let newStudentsCount = 0;
-    try {
-      const usersSnap = await getDocs(collection(db, 'users'));
-      usersSnap.forEach((d) => {
-        const u = d.data();
-        if (u.createdAt) {
-          const created = u.createdAt.toDate ? u.createdAt.toDate() : new Date(u.createdAt);
-          if (created >= todayStart) {
-            newStudentsCount++;
-          }
-        }
-      });
-    } catch (e) {
-      console.warn('Erro ao ler novos alunos:', e);
-    }
-
-    let totalRevenue = 0;
-    let enrollmentsCount = 0;
-
-    try {
-      const purchasesSnap = await getDocs(collection(db, 'purchases'));
-      purchasesSnap.forEach((d) => {
-        const p = d.data();
-        const pDate = p.createdAt?.toDate ? p.createdAt.toDate() : p.createdAt ? new Date(p.createdAt) : null;
-        if (!pDate || pDate >= todayStart) {
-          enrollmentsCount++;
-          totalRevenue += Number(p.price || p.amount || 0);
-        }
-      });
-    } catch (e) {
-      console.warn('Erro ao ler compras do dia:', e);
-    }
-
-    const formattedRevenue = new Intl.NumberFormat('pt-AO', {
-      style: 'currency',
-      currency: 'AOA',
-      maximumFractionDigits: 0,
-    })
-      .format(totalRevenue)
-      .replace('AOA', 'Kz');
-
-    const title = `📊 Relatório Diário de Desempenho (${scheduledTime})`;
-    const message = `Resumo de Hoje: 💰 Faturamento: ${formattedRevenue} | 👥 ${newStudentsCount} Novos Alunos | 🎓 ${enrollmentsCount} Novas Matrículas efetuadas!`;
-
-    await sendSystemNotification({
-      type: 'general',
-      scope: 'admin',
-      title,
-      message,
-      link: '/analytics',
-      targetRole: 'admin',
-      metadata: {
-        isDailySummary: true,
-        revenue: totalRevenue,
-        newStudents: newStudentsCount,
-        enrollments: enrollmentsCount,
-        generatedAt: new Date().toISOString(),
-      },
-    });
-
-    return {
-      success: true,
-      revenue: totalRevenue,
-      newStudents: newStudentsCount,
-      enrollments: enrollmentsCount,
-    };
+    const userSnap = await getDoc(doc(db, 'users', currentUser.uid));
+    recordMeteredFirestoreReads(1);
+    if (!userSnap.exists()) return false;
+    const data = userSnap.data();
+    const role = String(data?.role || '').toLowerCase();
+    const subStatus = String(data?.subscriptionStatus || '').toLowerCase();
+    return role === 'admin' && subStatus === 'active';
   } catch (err) {
-    console.error('Erro ao gerar relatório diário de desempenho:', err);
+    if (isQuotaExhaustedError(err)) {
+      markFirestoreQuotaExhausted();
+    }
+    return false;
+  }
+};
+
+/**
+ * Executa varredura real no Firestore (coleções `users` e `transactions`)
+ * calculando os totais exatos Diário, Mensal e Anual antes do envio de qualquer notificação.
+ */
+export const scanAdminBillingAndRegistrationsMetrics = async (
+  referenceDate: Date = new Date()
+): Promise<AdminBillingScanResult> => {
+  if (isDailyReadAccessDisabledSync()) {
+    throw new Error('Leituras do Firestore temporariamente desativadas pelo modo de cota diária.');
+  }
+
+  const qState = getQuotaState();
+  if (qState.quotaExhaustedDetected) {
+    throw new Error('Cota do Firestore esgotada; varredura cancelada para evitar dados zerados.');
+  }
+
+  const isAuthorizedAdmin = await verifyActiveAdminCaller();
+  if (!isAuthorizedAdmin) {
+    throw new Error('Sessão sem permissão administrativa ativa para varrer faturamento e cadastros.');
+  }
+
+  const refYear = referenceDate.getFullYear();
+  const refMonth = referenceDate.getMonth();
+  const refDay = referenceDate.getDate();
+
+  const dayStart = new Date(refYear, refMonth, refDay, 0, 0, 0, 0);
+  const dayEnd = new Date(refYear, refMonth, refDay, 23, 59, 59, 999);
+  const monthStart = new Date(refYear, refMonth, 1, 0, 0, 0, 0);
+  const monthEnd = new Date(refYear, refMonth + 1, 0, 23, 59, 59, 999);
+  const yearStart = new Date(refYear, 0, 1, 0, 0, 0, 0);
+  const yearEnd = new Date(refYear, 11, 31, 23, 59, 59, 999);
+
+  let usersSnap;
+  let txSnap;
+  try {
+    [usersSnap, txSnap] = await Promise.all([
+      getDocs(collection(db, 'users')),
+      getDocs(collection(db, 'transactions')),
+    ]);
+    recordMeteredFirestoreReads(Math.max(1, usersSnap.size) + Math.max(1, txSnap.size));
+  } catch (err) {
+    if (isQuotaExhaustedError(err)) {
+      markFirestoreQuotaExhausted();
+    }
     throw err;
   }
+
+  const uniqueAllStudents = new Set<string>();
+  const uniqueDailyStudents = new Set<string>();
+  const uniqueMonthlyStudents = new Set<string>();
+  const uniqueAnnualStudents = new Set<string>();
+
+  usersSnap.forEach((docSnap) => {
+    const u = docSnap.data();
+    if (!isStudentAccountRecord(u)) return;
+
+    const cleanEmail = String(u.email || '').trim().toLowerCase();
+    const dedupKey = cleanEmail ? `email:${cleanEmail}` : `uid:${docSnap.id}`;
+    uniqueAllStudents.add(dedupKey);
+
+    const regDate = extractStudentRegistrationDate(u);
+    if (!regDate) return;
+
+    if (regDate >= dayStart && regDate <= dayEnd) {
+      uniqueDailyStudents.add(dedupKey);
+    }
+    if (regDate >= monthStart && regDate <= monthEnd) {
+      uniqueMonthlyStudents.add(dedupKey);
+    }
+    if (regDate >= yearStart && regDate <= yearEnd) {
+      uniqueAnnualStudents.add(dedupKey);
+    }
+  });
+
+  let dailyRevenue = 0;
+  let dailyEnrollments = 0;
+  let monthlyRevenue = 0;
+  let monthlyEnrollments = 0;
+  let annualRevenue = 0;
+  let annualEnrollments = 0;
+  let totalApprovedRevenueAllTime = 0;
+
+  txSnap.forEach((docSnap) => {
+    const tx = docSnap.data();
+    const status = String(tx.status || '').trim().toLowerCase();
+    if (status !== 'approved') return;
+
+    const rawAmount = tx.amount ?? tx.price ?? tx.finalPrice ?? 0;
+    const numericAmount = Number(rawAmount);
+    const amount = Number.isFinite(numericAmount) && numericAmount > 0 ? numericAmount : 0;
+
+    totalApprovedRevenueAllTime += amount;
+
+    const txDate = extractTransactionEffectiveDate(tx);
+    if (!txDate) return;
+
+    if (txDate >= dayStart && txDate <= dayEnd) {
+      dailyRevenue += amount;
+      dailyEnrollments++;
+    }
+    if (txDate >= monthStart && txDate <= monthEnd) {
+      monthlyRevenue += amount;
+      monthlyEnrollments++;
+    }
+    if (txDate >= yearStart && txDate <= yearEnd) {
+      annualRevenue += amount;
+      annualEnrollments++;
+    }
+  });
+
+  const dayLabel = `${String(refDay).padStart(2, '0')}/${String(refMonth + 1).padStart(2, '0')}/${refYear}`;
+  const monthLabel = `${MONTH_NAMES_PT[refMonth] || String(refMonth + 1)}/${refYear}`;
+  const yearLabel = String(refYear);
+
+  return {
+    scannedAt: new Date().toISOString(),
+    daily: {
+      periodKey: getLocalDateKey(referenceDate),
+      label: dayLabel,
+      revenue: dailyRevenue,
+      newStudents: uniqueDailyStudents.size,
+      enrollments: dailyEnrollments,
+    },
+    monthly: {
+      periodKey: getLocalMonthKey(referenceDate),
+      label: monthLabel,
+      revenue: monthlyRevenue,
+      newStudents: uniqueMonthlyStudents.size,
+      enrollments: monthlyEnrollments,
+    },
+    annual: {
+      periodKey: getLocalYearKey(referenceDate),
+      label: yearLabel,
+      revenue: annualRevenue,
+      newStudents: uniqueAnnualStudents.size,
+      enrollments: annualEnrollments,
+    },
+    totalStudents: uniqueAllStudents.size,
+    totalApprovedRevenueAllTime,
+  };
+};
+
+const getSummaryPeriodKey = (period: BillingReportPeriod, refDate: Date): string => {
+  if (period === 'monthly') return `monthly_${getLocalMonthKey(refDate)}`;
+  if (period === 'annual') return `annual_${getLocalYearKey(refDate)}`;
+  return `daily_${getLocalDateKey(refDate)}`;
+};
+
+const billingSummaryInFlight = new Map<string, Promise<any>>();
+
+export const generateAdminBillingSummaryNotification = async (
+  period: BillingReportPeriod = 'daily',
+  options?: {
+    scheduledTime?: string;
+    force?: boolean;
+    targetDate?: Date;
+  }
+) => {
+  const refDate = options?.targetDate ? new Date(options.targetDate) : new Date();
+  const summaryPeriodKey = getSummaryPeriodKey(period, refDate);
+  const force = Boolean(options?.force);
+
+  if (!force && billingSummaryInFlight.has(summaryPeriodKey)) {
+    return billingSummaryInFlight.get(summaryPeriodKey)!;
+  }
+
+  const runPromise = (async () => {
+    try {
+      if (isDailyReadAccessDisabledSync()) {
+        throw new Error('Leituras do Firestore temporariamente desativadas pelo modo de cota diária.');
+      }
+
+      const qState = getQuotaState();
+      if (qState.quotaExhaustedDetected) {
+        throw new Error('Cota do Firestore esgotada; relatório cancelado para evitar dados zerados.');
+      }
+
+      const isAuthorizedAdmin = await verifyActiveAdminCaller();
+      if (!isAuthorizedAdmin) {
+        throw new Error('Sessão sem permissão administrativa ativa para gerar relatório.');
+      }
+
+      if (!force) {
+        const existingSnap = await getDocs(
+          query(
+            collection(db, 'notifications'),
+            where('metadata.summaryPeriodKey', '==', summaryPeriodKey),
+            limit(1)
+          )
+        );
+        recordMeteredFirestoreReads(Math.max(1, existingSnap.size));
+        if (!existingSnap.empty) {
+          const existingMeta = existingSnap.docs[0].data()?.metadata || {};
+          return {
+            success: true,
+            skipped: true,
+            period,
+            summaryPeriodKey,
+            revenue: Number(existingMeta.revenue || 0),
+            newStudents: Number(existingMeta.newStudents || 0),
+            enrollments: Number(existingMeta.enrollments || 0),
+            daily: existingMeta.daily || null,
+            monthly: existingMeta.monthly || null,
+            annual: existingMeta.annual || null,
+          };
+        }
+      }
+
+      // Varredura real obrigatória de cadastros (users) e faturamento aprovado (transactions)
+      const scan = await scanAdminBillingAndRegistrationsMetrics(refDate);
+      const targetMetrics =
+        period === 'monthly' ? scan.monthly : period === 'annual' ? scan.annual : scan.daily;
+
+      const scheduledTime = options?.scheduledTime || '20:00';
+      let title = '';
+      let message = '';
+
+      if (period === 'monthly') {
+        title = `📅 Faturamento Mensal (${scan.monthly.label})`;
+        message = `Resumo de ${scan.monthly.label}: 💰 Faturamento: ${formatKzAmount(scan.monthly.revenue)} | 👥 ${scan.monthly.newStudents} Novo(s) Registro(s) no Mês | 🎓 ${scan.monthly.enrollments} Matrícula(s) | 📆 Acumulado Anual (${scan.annual.label}): ${formatKzAmount(scan.annual.revenue)} (${scan.annual.newStudents} registros)`;
+      } else if (period === 'annual') {
+        title = `📆 Faturamento Anual (${scan.annual.label})`;
+        message = `Resumo do Ano ${scan.annual.label}: 💰 Faturamento Anual: ${formatKzAmount(scan.annual.revenue)} | 👥 ${scan.annual.newStudents} Estudante(s) Registrado(s) no Ano | 🎓 ${scan.annual.enrollments} Matrícula(s) Aprovada(s) | 👥 Base Total: ${scan.totalStudents} Estudante(s)`;
+      } else {
+        title = `📊 Faturamento Diário (${scan.daily.label} · ${scheduledTime})`;
+        message = `Hoje (${scan.daily.label}): 💰 Faturamento: ${formatKzAmount(scan.daily.revenue)} | 👥 ${scan.daily.newStudents} Novo(s) Registro(s) | 🎓 ${scan.daily.enrollments} Matrícula(s) | 📅 Mês (${scan.monthly.label}): ${formatKzAmount(scan.monthly.revenue)} (${scan.monthly.newStudents} reg.) | 📆 Ano (${scan.annual.label}): ${formatKzAmount(scan.annual.revenue)} (${scan.annual.newStudents} reg.)`;
+      }
+
+      await sendSystemNotification({
+        type: 'general',
+        scope: 'admin',
+        title,
+        message,
+        link: '/analytics',
+        targetRole: 'admin',
+        metadata: {
+          isDailySummary: period === 'daily',
+          isBillingSummary: true,
+          summaryPeriod: period,
+          summaryPeriodKey,
+          revenue: targetMetrics.revenue,
+          newStudents: targetMetrics.newStudents,
+          enrollments: targetMetrics.enrollments,
+          daily: scan.daily,
+          monthly: scan.monthly,
+          annual: scan.annual,
+          totalStudents: scan.totalStudents,
+          totalApprovedRevenueAllTime: scan.totalApprovedRevenueAllTime,
+          generatedAt: scan.scannedAt,
+        },
+      });
+
+      return {
+        success: true,
+        skipped: false,
+        period,
+        summaryPeriodKey,
+        revenue: targetMetrics.revenue,
+        newStudents: targetMetrics.newStudents,
+        enrollments: targetMetrics.enrollments,
+        daily: scan.daily,
+        monthly: scan.monthly,
+        annual: scan.annual,
+      };
+    } catch (err) {
+      console.error(`Erro ao gerar relatório de faturamento (${period}):`, err);
+      throw err;
+    } finally {
+      if (!force) {
+        billingSummaryInFlight.delete(summaryPeriodKey);
+      }
+    }
+  })();
+
+  if (!force) {
+    billingSummaryInFlight.set(summaryPeriodKey, runPromise);
+  }
+
+  return runPromise;
+};
+
+export const generateDailyAdminSummaryNotification = async (
+  scheduledTime: string = '20:00',
+  options?: { force?: boolean; targetDate?: Date }
+) => {
+  return generateAdminBillingSummaryNotification('daily', {
+    scheduledTime,
+    force: options?.force,
+    targetDate: options?.targetDate,
+  });
+};
+
+export const generateMonthlyAdminSummaryNotification = async (options?: {
+  force?: boolean;
+  targetDate?: Date;
+}) => {
+  return generateAdminBillingSummaryNotification('monthly', {
+    force: options?.force,
+    targetDate: options?.targetDate,
+  });
+};
+
+export const generateAnnualAdminSummaryNotification = async (options?: {
+  force?: boolean;
+  targetDate?: Date;
+}) => {
+  return generateAdminBillingSummaryNotification('annual', {
+    force: options?.force,
+    targetDate: options?.targetDate,
+  });
 };
 
 let studentRemindersInFlight: Promise<void> | null = null;
